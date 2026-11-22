@@ -371,10 +371,19 @@ enum hrtimer_restart ged_sw_vsync_check_cb(struct hrtimer *timer)
 			ged_alloc_atomic(sizeof(struct GED_NOTIFY_SW_SYNC));
 
 #ifndef ENABLE_TIMER_BACKUP
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+		{
+			struct GpuUtilization_Ex util_ex;
+
+			ged_dvfs_cal_gpu_utilization_ex(&gpu_av_loading,
+				&gpu_block, &gpu_idle, &util_ex);
+		}
+#else
 		ged_dvfs_cal_gpu_utilization(&gpu_av_loading,
 			&gpu_block, &gpu_idle);
+#endif /* GED_ENABLE_DVFS_LOADING_MODE */
 		gpu_loading = gpu_av_loading;
-#endif
+#endif /* ENABLE_TIMER_BACKUP */
 		if (false == g_bGPUClock && 0 == gpu_loading
 			&& (temp - g_ns_gpu_on_ts > GED_DVFS_TIMER_TIMEOUT)) {
 			if (psNotify) {
