@@ -94,8 +94,10 @@ static uint32_t _cal_urate(uint32_t fractions, uint32_t denominator)
 		urate = fractions / value;
 		if (urate > 100)
 			urate = 100;
-		else if (!urate)
-			urate = 1;
+		/* urate == 0 is valid: fractions is genuinely zero (GPU idle).
+		 * Do NOT round up to 1 - that creates phantom 1% load which
+		 * prevents the GED timer from shutting off when truly idle and
+		 * causes freq to get stuck above the minimum OPP. */
 	}
 
 	return urate;

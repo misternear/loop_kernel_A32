@@ -26,6 +26,8 @@
 #endif
 
 static bool mfg_powered;
+/* Pending OPP index requested while MFG was off; -1 = none pending */
+static int mfg_pending_opp_idx = -1;
 static DEFINE_MUTEX(mfg_pm_lock);
 static struct kbase_device *mali_kbdev;
 #if IS_ENABLED(CONFIG_PROC_FS)
@@ -46,6 +48,16 @@ void mtk_common_pm_mfg_active(void)
 {
 	mutex_lock(&mfg_pm_lock);
 	mfg_powered = true;
+	/* Apply any freq change that was requested while MFG was off so the
+	 * hardware OPP and GED's view of the current freq stay in sync. */
+	if (mfg_pending_opp_idx >= 0) {
+#if defined(CONFIG_MACH_MT6768)
+		mt_gpufreq_target(mfg_pending_opp_idx, false);
+#else
+		mt_gpufreq_target(mfg_pending_opp_idx, KIR_POLICY);
+#endif
+		mfg_pending_opp_idx = -1;
+	}
 	mutex_unlock(&mfg_pm_lock);
 }
 
@@ -67,6 +79,14 @@ int mtk_common_gpufreq_commit(int opp_idx)
 	#else
 		ret = mt_gpufreq_target(opp_idx, KIR_POLICY);
         #endif
+	} else if (opp_idx >= 0) {
+		/* MFG is currently off.  Record the target OPP so it is
+		 * applied in mtk_common_pm_mfg_active() when the GPU comes
+		 * back on.  Without this, the gpufreq OPP and GED's cached
+		 * cur-freq-index diverge, causing the GPU freq to appear
+		 * stuck at a random value across power cycles. */
+		mfg_pending_opp_idx = opp_idx;
+		ret = 0;
 	}
 	mutex_unlock(&mfg_pm_lock);
 
