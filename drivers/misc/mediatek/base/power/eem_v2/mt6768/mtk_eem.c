@@ -1328,6 +1328,7 @@ static void eem_save_final_volt_aee(struct eem_det *ndet)
 
 static void get_volt_table_in_thread(struct eem_det *det)
 {
+	int volt_floor = 0;
 #if ENABLE_LOO
 	unsigned int init2chk = 0;
 	struct eem_det *highdet;
@@ -1723,12 +1724,16 @@ static void get_volt_table_in_thread(struct eem_det *det)
 
 	}
 
-	/* Top-down monotonicity pass: lower frequencies (higher indices) MUST have strictly lower voltages */
+	/* Keep descending OPP voltages, allowing plateaus at the floor. */
+	if (ndet->ctrl_id != EEM_CTRL_GPU)
+		volt_floor = clamp(ndet->ops->eem_2_pmic(ndet, ndet->VMIN),
+				   0, 127);
+
 	for (i = 1; i < ndet->num_freq_tbl; i++) {
-		if (ndet->volt_tbl_pmic[i] >= ndet->volt_tbl_pmic[i-1]) {
-			int capped = ndet->volt_tbl_pmic[i-1] - 1;
-			if (capped < 0) capped = 0;
-			ndet->volt_tbl_pmic[i] = capped;
+		if (ndet->volt_tbl_pmic[i] >= ndet->volt_tbl_pmic[i - 1]) {
+			int capped = (int)ndet->volt_tbl_pmic[i - 1] - 1;
+
+			ndet->volt_tbl_pmic[i] = max(capped, volt_floor);
 		}
 	}
 
