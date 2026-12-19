@@ -91,6 +91,7 @@ do_build() {
 
 do_package() {
     IMAGE="$OUT_DIR/arch/arm64/boot/Image"
+    
     if [ ! -f "$IMAGE" ]; then
         echo "[-] Error: Built kernel image not found at $IMAGE"
         exit 1
@@ -102,12 +103,14 @@ do_package() {
     fi
     
     echo "[*] Packaging kernel into AnyKernel3..."
-    cp "$IMAGE" "$ANYKERNEL_DIR/zImage"
+    rm -f "$ANYKERNEL_DIR"/Image* "$ANYKERNEL_DIR"/zImage* "$ANYKERNEL_DIR"/dtb*
+    cp "$IMAGE" "$ANYKERNEL_DIR/Image"
     
     (
         cd "$ANYKERNEL_DIR" || exit 1
         ZIP_NAME="kernel-loop.zip"
-        zip -r -0 -q "../$ZIP_NAME" . -x "*/.git/*"
+        rm -f "../$ZIP_NAME"
+        zip -r -q "../$ZIP_NAME" . -x ".git*" -x "*/.git*"
         echo "[+] Successfully packaged: $ZIP_NAME"
     )
 }

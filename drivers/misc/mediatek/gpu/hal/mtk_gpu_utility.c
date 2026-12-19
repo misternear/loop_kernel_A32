@@ -27,9 +27,11 @@ EXPORT_SYMBOL(mtk_get_gpu_memory_usage_fp);
 
 bool mtk_get_gpu_memory_usage(unsigned int *pMemUsage)
 {
-	if (NULL != mtk_get_gpu_memory_usage_fp) {
+	typeof(mtk_get_gpu_memory_usage_fp) cb = READ_ONCE(mtk_get_gpu_memory_usage_fp);
+
+	if (cb) {
 		if (pMemUsage) {
-			*pMemUsage = mtk_get_gpu_memory_usage_fp();
+			*pMemUsage = cb();
 			return true;
 		}
 	}
@@ -652,8 +654,10 @@ EXPORT_SYMBOL(mtk_get_gpu_pmu_init_fp);
 
 bool mtk_get_gpu_pmu_init(GPU_PMU *pmus, int pmu_size, int *ret_size)
 {
-	if (mtk_get_gpu_pmu_init_fp != NULL)
-		return mtk_get_gpu_pmu_init_fp(pmus, pmu_size, ret_size) == 0;
+	typeof(mtk_get_gpu_pmu_init_fp) cb = READ_ONCE(mtk_get_gpu_pmu_init_fp);
+
+	if (cb)
+		return cb(pmus, pmu_size, ret_size) == 0;
 	return false;
 }
 EXPORT_SYMBOL(mtk_get_gpu_pmu_init);
@@ -665,8 +669,10 @@ EXPORT_SYMBOL(mtk_get_gpu_pmu_swapnreset_fp);
 
 bool mtk_get_gpu_pmu_swapnreset(GPU_PMU *pmus, int pmu_size)
 {
-	if (mtk_get_gpu_pmu_swapnreset_fp != NULL)
-		return mtk_get_gpu_pmu_swapnreset_fp(pmus, pmu_size) == 0;
+	typeof(mtk_get_gpu_pmu_swapnreset_fp) cb = READ_ONCE(mtk_get_gpu_pmu_swapnreset_fp);
+
+	if (cb)
+		return cb(pmus, pmu_size) == 0;
 	return false;
 }
 EXPORT_SYMBOL(mtk_get_gpu_pmu_swapnreset);
@@ -758,8 +764,10 @@ EXPORT_SYMBOL(mtk_get_gpu_pmu_deinit_fp);
 
 bool mtk_get_gpu_pmu_deinit(void)
 {
-	if (mtk_get_gpu_pmu_deinit_fp != NULL)
-		return mtk_get_gpu_pmu_deinit_fp() == 0;
+	typeof(mtk_get_gpu_pmu_deinit_fp) cb = READ_ONCE(mtk_get_gpu_pmu_deinit_fp);
+
+	if (cb)
+		return cb() == 0;
 	return false;
 }
 EXPORT_SYMBOL(mtk_get_gpu_pmu_deinit);
@@ -769,8 +777,10 @@ EXPORT_SYMBOL(mtk_get_gpu_pmu_swapnreset_stop_fp);
 
 bool mtk_get_gpu_pmu_swapnreset_stop(void)
 {
-	if (mtk_get_gpu_pmu_swapnreset_stop_fp != NULL)
-		return mtk_get_gpu_pmu_swapnreset_stop_fp() == 0;
+	typeof(mtk_get_gpu_pmu_swapnreset_stop_fp) cb = READ_ONCE(mtk_get_gpu_pmu_swapnreset_stop_fp);
+
+	if (cb)
+		return cb() == 0;
 	return false;
 }
 EXPORT_SYMBOL(mtk_get_gpu_pmu_swapnreset_stop);

@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0
+# A32 uses the MT6768 Job Manager and the existing platform DVFS/GED stack.
+CONFIG_MALI_MIDGARD := y
+CONFIG_MALI_REAL_HW := y
+CONFIG_MALI_PLATFORM_NAME := "mt6768"
+CONFIG_MALI_CSF_SUPPORT := n
+CONFIG_MALI_DEVFREQ := n
+CONFIG_MALI_MIDGARD_DVFS := n
+CONFIG_MALI_KUTF := n
+
+ccflags-y += -DMALI_KBASE_BUILD -DCONFIG_MALI_REAL_HW=1 -DMALI_A32_MT6768_BACKPORT
+ccflags-$(CONFIG_MTK_GPU_COMMON_DVFS_SUPPORT) += -DCONFIG_MTK_GPU_COMMON_DVFS
+
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/gpu/ged/include
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat

@@ -1,0 +1,19 @@
+
+curr := platform/mtk_platform_common
+
+obj-y += $(curr)/mtk_platform_common.o
+obj-y += $(curr)/mtk_gpu_dvfs.o
+obj-y += $(curr)/mtk_mfg_counter.o
+# A32 baseline has GPU SWPM disabled; Arm r49 removed the old vinstr reader.
+# Never pretend that the optional GPU SWPM protocol is supported by this port.
+ifeq ($(CONFIG_MTK_GPU_SWPM_SUPPORT),y)
+    $(error A32 r49p1 prototype does not provide the legacy GPU SWPM/vinstr path)
+endif
+
+ccflags-y += -I$(srctree)/drivers/devfreq/
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include/swpm_v1/
+
+ifeq ($(CONFIG_MTK_PERF_TRACKER),y)
+ccflags-y += -I$(srctree)/drivers/misc/mediatek/perf/
+endif
+

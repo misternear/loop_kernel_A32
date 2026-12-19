@@ -345,6 +345,13 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 	unsigned int *pui32Block, unsigned int *pui32Idle)
 #endif
 {
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+	typeof(ged_dvfs_cal_gpu_utilization_ex_fp) cb =
+		READ_ONCE(ged_dvfs_cal_gpu_utilization_ex_fp);
+#else
+	typeof(ged_dvfs_cal_gpu_utilization_fp) cb =
+		READ_ONCE(ged_dvfs_cal_gpu_utilization_fp);
+#endif
 	unsigned long long TS_us;
 	unsigned long long TS_base_us;
 	unsigned long long TS_p_on_us;
@@ -352,15 +359,15 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 	unsigned long ui32IRQFlags;
 
 #ifdef GED_ENABLE_DVFS_LOADING_MODE
-	if (ged_dvfs_cal_gpu_utilization_ex_fp != NULL) {
-		ged_dvfs_cal_gpu_utilization_ex_fp(pui32Loading, pui32Block,
+	if (cb) {
+		cb(pui32Loading, pui32Block,
 			pui32Idle, (void *) Util_Ex);
 
 		memcpy((void *)&g_Util_Ex, (void *)Util_Ex,
 			sizeof(struct GpuUtilization_Ex));
 #else
-	if (ged_dvfs_cal_gpu_utilization_fp != NULL) {
-		ged_dvfs_cal_gpu_utilization_fp(pui32Loading,
+	if (cb) {
+		cb(pui32Loading,
 			pui32Block, pui32Idle);
 #endif
 		if (pui32Loading) {
@@ -576,13 +583,14 @@ void ged_opp_stat_step(void)
 bool ged_dvfs_gpu_freq_commit(unsigned long ui32NewFreqID,
 	unsigned long ui32NewFreq, GED_DVFS_COMMIT_TYPE eCommitType)
 {
+	typeof(ged_dvfs_gpu_freq_commit_fp) commit_cb = READ_ONCE(ged_dvfs_gpu_freq_commit_fp);
 	int bCommited = false;
 	unsigned long ui32CurFreqID;
 
 	ui32CurFreqID = mt_gpufreq_get_cur_freq_index();
 	if (eCommitType == GED_DVFS_DEFAULT_COMMIT)
 		g_last_def_commit_freq_id = ui32NewFreqID;
-	if (ged_dvfs_gpu_freq_commit_fp != NULL) {
+	if (commit_cb) {
 
 		if (ui32NewFreqID > g_bottom_freq_id) {
 			ui32NewFreqID = g_bottom_freq_id;
@@ -635,7 +643,7 @@ bool ged_dvfs_gpu_freq_commit(unsigned long ui32NewFreqID,
 		if (ui32NewFreqID != ui32CurFreqID) {
 			/* call to DVFS module */
 			g_ged_dvfs_commit_idx = ui32NewFreqID;
-			ged_dvfs_gpu_freq_commit_fp(ui32NewFreqID, eCommitType,
+			commit_cb(ui32NewFreqID, eCommitType,
 				&bCommited);
 			/*
 			 * To-Do: refine previous freq contributions,
