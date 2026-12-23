@@ -58,6 +58,7 @@ static u64 g_fallback_time_out = GED_DVFS_FB_TIMER_TIMEOUT;
 static struct hrtimer g_HT_hwvsync_emu;
 
 #include "ged_dvfs.h"
+#include "ged_a06_policy.h"
 #include "ged_global.h"
 
 static struct workqueue_struct *g_psNotifyWorkQueue;
@@ -118,6 +119,9 @@ static void ged_notify_sw_sync_work_handle(struct work_struct *psWork)
 	struct GED_NOTIFY_SW_SYNC *psNotify =
 		GED_CONTAINER_OF(psWork, struct GED_NOTIFY_SW_SYNC, sWork);
 	unsigned long long temp;
+#ifdef GED_ENABLE_FB_DVFS
+	struct ged_a06_snapshot snapshot;
+#endif
 
 	temp = 0;
 	if (psNotify) {
@@ -125,6 +129,10 @@ static void ged_notify_sw_sync_work_handle(struct work_struct *psWork)
 		ged_sw_vsync_event(false);
 #ifdef ENABLE_TIMER_BACKUP
 		temp = ged_get_time();
+#ifdef GED_ENABLE_FB_DVFS
+		if (ged_a06_get_snapshot(&snapshot))
+			ged_set_backup_timer_timeout(ged_a06_timeout(&snapshot, temp));
+#endif
 
 		if (temp-sw_vsync_ts > GED_DVFS_TIMER_TIMEOUT) {
 			do_div(temp, 1000);

@@ -38,6 +38,7 @@
 
 #include "disp_session.h"
 #include "ged_dvfs.h"
+#include "ged_a06_policy.h"
 #include "ged_monitor_3D_fence.h"
 #include <ged_notify_sw_vsync.h>
 #include "ged_log.h"
@@ -67,6 +68,7 @@ static unsigned int gpu_power;
 static unsigned int gpu_dvfs_enable;
 static unsigned int gpu_debug_enable;
 static unsigned int g_lb_down_count = 1;
+static struct ged_a06_fallback a06_fallback;
 /* Do not reinterpret the legacy dvfs_step_mode bitfield. */
 static bool a06_bounded_steps = true;
 module_param(a06_bounded_steps, bool, 0444);
@@ -2015,6 +2017,8 @@ void ged_dvfs_run(unsigned long t, long phase, unsigned long ul3DFenceDoneTime)
 {
 	unsigned long ui32IRQFlags;
 	unsigned int gpu_freq_pre;
+	struct ged_a06_snapshot snapshot;
+	bool hold_down = false;
 
 	mutex_lock(&gsDVFSLock);
 
@@ -2075,10 +2079,17 @@ void ged_dvfs_run(unsigned long t, long phase, unsigned long ul3DFenceDoneTime)
 		if (phase == GED_DVFS_TIMER_BACKUP)
 #endif
 		{
+			/* Hold downsteps only for a fresh overdue queue, at most 50ms. */
+			if (ged_a06_get_snapshot(&snapshot))
+				hold_down = ged_a06_hold_down(&a06_fallback, &snapshot,
+					ged_get_time());
 			/* timer-backup DVFS use only */
 			if (ged_dvfs_policy(gpu_loading,
 				&g_ui32FreqIDFromPolicy, t, phase,
 				ul3DFenceDoneTime, false)) {
+				if (hold_down && g_ui32FreqIDFromPolicy >
+					mt_gpufreq_get_cur_freq_index())
+					g_ui32FreqIDFromPolicy = mt_gpufreq_get_cur_freq_index();
 				gpu_freq_pre = mt_gpufreq_get_cur_freq();
 				g_computed_freq_id = g_ui32FreqIDFromPolicy;
 				ged_dvfs_gpu_freq_commit(g_ui32FreqIDFromPolicy,

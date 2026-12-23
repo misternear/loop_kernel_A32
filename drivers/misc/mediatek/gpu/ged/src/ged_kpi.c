@@ -19,6 +19,7 @@
 #include <linux/module.h>
 #include <linux/version.h>
 #include <ged_kpi.h>
+#include "ged_a06_policy.h"
 #include <ged_base.h>
 #include <ged_hashtable.h>
 #include <ged_dvfs.h>
@@ -299,6 +300,120 @@ module_param(ap_self_frc_detection_rate, uint, 0644);
  */
 struct GED_KPI_HEAD *main_head;
 struct GED_KPI_HEAD *prev_main_head;
+static bool a06_timer_cadence = true;
+module_param(a06_timer_cadence, bool, 0444);
+static bool a06_producer_selection = true;
+module_param(a06_producer_selection, bool, 0444);
+/* All head/list access stays on the single KPI workqueue. */
+static u64 a06_candidate_id, a06_candidate_stamp;
+static unsigned int a06_candidate_count;
+static DEFINE_SPINLOCK(a06_snapshot_lock);
+static struct ged_a06_snapshot a06_snapshot;
+
+bool ged_a06_get_snapshot(struct ged_a06_snapshot *snapshot)
+{
+	unsigned long flags;
+
+	if (!a06_timer_cadence)
+		return false;
+	spin_lock_irqsave(&a06_snapshot_lock, flags);
+	*snapshot = a06_snapshot;
+	spin_unlock_irqrestore(&a06_snapshot_lock, flags);
+	return true;
+}
+
+static unsigned int ged_a06_pending(struct GED_KPI_HEAD *head, u64 now,
+	u64 *oldest)
+{
+	struct GED_KPI *frame;
+	unsigned int count = 0;
+
+	*oldest = 0;
+	list_for_each_entry(frame, &head->sList, sList) {
+		if (!(frame->ulMask & GED_TIMESTAMP_TYPE_1) ||
+			!ged_a06_fresh(frame->ullTimeStamp1, now, head->t_gpu_target))
+			continue;
+		if ((frame->ulMask & GED_TIMESTAMP_TYPE_2) &&
+			frame->ullTimeStamp2 >= frame->ullTimeStamp1 &&
+			frame->ullTimeStamp2 <= now)
+			continue;
+		if (!*oldest || frame->ullTimeStamp1 < *oldest)
+			*oldest = frame->ullTimeStamp1;
+		count++;
+	}
+	return count;
+}
+
+static void ged_a06_publish(u64 now)
+{
+	struct ged_a06_snapshot next = { 0 };
+	unsigned long flags;
+
+	if (!a06_timer_cadence)
+		return;
+	if (main_head && !main_head->isSF &&
+		ged_a06_fresh(main_head->last_TimeStamp1, now,
+			main_head->t_gpu_target)) {
+		next.id = main_head->ullWnd;
+		next.queue = main_head->last_TimeStamp1;
+		next.target = main_head->t_gpu_target;
+		next.pending = ged_a06_pending(main_head, now, &next.oldest);
+		next.valid = true;
+	}
+	spin_lock_irqsave(&a06_snapshot_lock, flags);
+	a06_snapshot = next;
+	spin_unlock_irqrestore(&a06_snapshot_lock, flags);
+#ifdef GED_ENABLE_FB_DVFS
+	ged_set_backup_timer_timeout(ged_a06_timeout(&next, now));
+#endif
+}
+
+struct ged_a06_producer_scan {
+	struct GED_KPI_HEAD *head;
+	u64 now;
+	bool other_pending;
+};
+static GED_BOOL ged_a06_other_pending(unsigned long id, void *value, void *arg)
+{
+	struct GED_KPI_HEAD *head = value;
+	struct ged_a06_producer_scan *scan = arg;
+	u64 oldest;
+
+	if (head && head != scan->head && !head->isSF &&
+		ged_a06_pending(head, scan->now, &oldest))
+		scan->other_pending = true;
+	return GED_TRUE;
+}
+
+static void ged_a06_select_producer(struct GED_KPI_HEAD *head, u64 stamp,
+	u64 now)
+{
+	struct ged_a06_producer_scan scan = { .head = head, .now = now };
+
+	if (!a06_producer_selection || head->isSF ||
+		!ged_a06_fresh(stamp, now, head->t_gpu_target))
+		return;
+	if (main_head && !ged_a06_fresh(main_head->last_TimeStamp1, now,
+		main_head->t_gpu_target))
+		main_head = NULL;
+	ged_hashtable_iterator(gs_hashtable, ged_a06_other_pending, &scan);
+	if (scan.other_pending) {
+		a06_candidate_count = 0;
+		return;
+	}
+	if (!a06_candidate_count || a06_candidate_id != head->ullWnd ||
+		!ged_a06_fresh(a06_candidate_stamp, now, head->t_gpu_target)) {
+		a06_candidate_id = head->ullWnd;
+		a06_candidate_count = 1;
+	} else if (stamp <= a06_candidate_stamp) {
+		return;
+	} else if (a06_candidate_count < 3) {
+		a06_candidate_count++;
+	}
+	a06_candidate_stamp = stamp;
+	if (a06_candidate_count >= 3)
+		main_head = head;
+}
 /* end */
 
 /* for calculating KPI info per second */
@@ -682,8 +797,9 @@ static GED_BOOL ged_kpi_find_main_head_func(unsigned long ulID,
 static inline void ged_kpi_calc_kpi_info(u64 ulID, struct GED_KPI *psKPI
 	, struct GED_KPI_HEAD *psHead)
 {
-	ged_hashtable_iterator(gs_hashtable,
-		ged_kpi_find_main_head_func, (void *)NULL);
+	if (!a06_producer_selection)
+		ged_hashtable_iterator(gs_hashtable,
+			ged_kpi_find_main_head_func, (void *)NULL);
 #ifdef GED_KPI_DEBUG
 	/* check if there is a main rendering thread */
 	/* only SF is excluded from the group of considered candidates */
@@ -1305,8 +1421,16 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 
 			if (psHead->i32Count < 1
 			&& (psHead->sList.next == &(psHead->sList))) {
-				if (psHead == main_head)
+				if (psHead == main_head) {
 					main_head = NULL;
+					ged_a06_publish(ged_get_time());
+#ifdef GED_ENABLE_FB_DVFS
+					if (a06_timer_cadence)
+						ged_set_backup_timer_timeout(50000000ULL);
+#endif
+				}
+				if (psHead->ullWnd == a06_candidate_id)
+					a06_candidate_count = 0;
 #ifdef GED_ENABLE_TIMER_BASED_DVFS_MARGIN
 				spin_lock_irqsave(&gs_hashtableLock,
 					ulIRQFlags);
@@ -1459,6 +1583,9 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 			psKPI->QedBufferDelay = psHead->last_QedBufferDelay;
 			psHead->last_QedBufferDelay = 0;
 			psHead->last_TimeStamp1 = psKPI->ullTimeStamp1;
+			ged_a06_select_producer(psHead, psKPI->ullTimeStamp1,
+				ged_get_time());
+			ged_a06_publish(ged_get_time());
 
 #ifndef GED_ENABLE_FB_DVFS
 #ifdef GED_KPI_CPU_INFO
@@ -1657,6 +1784,7 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 				psHead->last_TimeStamp2 =
 					psTimeStamp->ullTimeStamp;
 				psHead->i32Gpu_uncompleted--;
+				ged_a06_publish(ged_get_time());
 				psKPI->gpu_loading = psTimeStamp->i32GPUloading;
 				if (psKPI->gpu_loading == 0)
 					mtk_get_gpu_loading(
@@ -1804,11 +1932,12 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 					g_psMEOW->gpu_time = -1;
 				}
 
-				if (!g_force_gpu_dvfs_fallback)
+				if (a06_timer_cadence)
+					ged_a06_publish(ged_get_time());
+				else if (!g_force_gpu_dvfs_fallback)
 					ged_set_backup_timer_timeout(0);
 				else
-					ged_set_backup_timer_timeout(
-						psKPI->t_gpu_target << 1);
+					ged_set_backup_timer_timeout(psKPI->t_gpu_target << 1);
 #endif /* GED_ENABLE_FB_DVFS */
 				ged_log_perf_trace_counter("t_gpu",
 					psKPI->t_gpu, psTimeStamp->pid,
@@ -2417,6 +2546,10 @@ void ged_dfrc_fps_limit_cb(unsigned int target_fps)
 /* ------------------------------------------------------------------- */
 GED_ERROR ged_kpi_system_init(void)
 {
+#ifdef GED_ENABLE_FB_DVFS
+	if (a06_timer_cadence)
+		ged_set_backup_timer_timeout(50000000ULL);
+#endif
 #ifdef MTK_GED_KPI
 #ifndef GED_BUFFER_LOG_DISABLE
 	ghLogBuf_KPI = ged_log_buf_alloc(GED_KPI_MAX_FPS * 10,
