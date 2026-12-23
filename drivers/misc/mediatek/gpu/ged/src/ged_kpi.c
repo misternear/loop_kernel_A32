@@ -215,6 +215,9 @@ struct GED_KPI {
 
 struct GED_TIMESTAMP {
 	GED_TIMESTAMP_TYPE eTimeStampType;
+#ifdef GED_ENABLE_FB_DVFS
+	bool owns_fb_event;
+#endif
 	int pid;
 	unsigned long long ullWnd;
 	unsigned long i32FrameID;
@@ -2128,6 +2131,16 @@ static void ged_kpi_work_cb(struct work_struct *psWork)
 		break;
 	}
 work_cb_end:
+#ifdef GED_ENABLE_FB_DVFS
+	if (psTimeStamp->owns_fb_event) {
+		unsigned long flags;
+
+		spin_lock_irqsave(&gsGpuUtilLock, flags);
+		psTimeStamp->owns_fb_event = false;
+		ged_dvfs_fb_event_put();
+		spin_unlock_irqrestore(&gsGpuUtilLock, flags);
+	}
+#endif
 	ged_free(psTimeStamp, sizeof(struct GED_TIMESTAMP));
 }
 /* ------------------------------------------------------------------- */
@@ -2160,6 +2173,10 @@ static GED_ERROR ged_kpi_push_timestamp(
 			return GED_ERROR_OOM;
 		}
 
+		/* Allocation is not assumed to be zero-filled. */
+#ifdef GED_ENABLE_FB_DVFS
+		psTimeStamp->owns_fb_event = false;
+#endif
 		if (eTimeStampType == GED_TIMESTAMP_TYPE_2) {
 #ifdef GED_ENABLE_FB_DVFS
 			spin_lock_irqsave(&gsGpuUtilLock, ui32IRQFlags);
@@ -2168,7 +2185,8 @@ static GED_ERROR ged_kpi_push_timestamp(
 #ifdef GED_ENABLE_DVFS_LOADING_MODE
 				struct GpuUtilization_Ex util_ex;
 #endif /* GED_ENABLE_DVFS_LOADING_MODE */
-				ged_kpi_trigger_fb_dvfs();
+				psTimeStamp->owns_fb_event =
+					ged_dvfs_fb_event_get();
 #ifdef GED_ENABLE_DVFS_LOADING_MODE
 				ged_dvfs_cal_gpu_utilization_ex(
 					&(psTimeStamp->i32GPUloading),
@@ -2196,7 +2214,10 @@ static GED_ERROR ged_kpi_push_timestamp(
 		psTimeStamp->isSF = isSF;
 		psTimeStamp->fence_addr = fence_addr;
 		INIT_WORK(&psTimeStamp->sWork, ged_kpi_work_cb);
-		queue_work(g_psWorkQueue, &psTimeStamp->sWork);
+		/* A fresh INIT_WORK must enqueue. False means already pending:
+		 * that worker retains ownership; do not release or free it here.
+		 */
+		WARN_ON_ONCE(!queue_work(g_psWorkQueue, &psTimeStamp->sWork));
 		switch (eTimeStampType) {
 		case GED_TIMESTAMP_TYPE_D:
 			break;

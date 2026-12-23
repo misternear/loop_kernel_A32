@@ -173,6 +173,9 @@ extern void (*ged_kpi_set_gpu_dvfs_hint_fp)(int t_gpu_target,
 	int boost_accum_gpu);
 
 #ifdef GED_ENABLE_FB_DVFS
+/* Caller must hold gsGpuUtilLock. */
+bool ged_dvfs_fb_event_get(void);
+void ged_dvfs_fb_event_put(void);
 extern int (*ged_kpi_gpu_dvfs_fp)(int t_gpu, int t_gpu_target,
 	int target_fps_margin, unsigned int force_fallback);
 extern void (*ged_kpi_trigger_fb_dvfs_fp)(void);

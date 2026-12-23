@@ -1168,7 +1168,26 @@ static int dvfs_margin_low_bound = 1; /* 1% headroom */
 module_param(gx_fb_dvfs_margin, int, 0644);
 #define GED_DVFS_BUSY_CYCLE_MONITORING_WINDOW_NUM 4
 #define GED_FB_DVFS_FERQ_DROP_RATIO_LIMIT 70
+/* Legacy exported trigger state is separate from event-owned KPI work. */
 static int is_fb_dvfs_triggered;
+static unsigned int ged_fb_pending;
+module_param(ged_fb_pending, uint, 0444);
+
+/* Both operations require gsGpuUtilLock, shared with timer sampling. */
+bool ged_dvfs_fb_event_get(void)
+{
+	if (WARN_ON_ONCE(ged_fb_pending == UINT_MAX))
+		return false;
+	ged_fb_pending++;
+	return true;
+}
+
+void ged_dvfs_fb_event_put(void)
+{
+	if (WARN_ON_ONCE(!ged_fb_pending))
+		return;
+	ged_fb_pending--;
+}
 static int is_fallback_mode_triggered;
 
 static int ged_dvfs_is_fallback_mode_triggered(void)
@@ -1415,6 +1434,7 @@ FB_RET:
 	mt_gpu_bw_qos_vcore(ged_dvfs_vcore(gpu_freq_pre,
 		mt_gpufreq_get_cur_freq(), true));
 #endif
+	/* Legacy ABI only: event-owned references end in the KPI worker. */
 	is_fb_dvfs_triggered = 0;
 	return ret_freq;
 }
@@ -2184,7 +2204,7 @@ void ged_dvfs_run(unsigned long t, long phase, unsigned long ul3DFenceDoneTime)
 	} else {
 #ifdef GED_ENABLE_FB_DVFS
 		spin_lock_irqsave(&gsGpuUtilLock, ui32IRQFlags);
-		if (is_fb_dvfs_triggered) {
+		if (ged_fb_pending || is_fb_dvfs_triggered) {
 			spin_unlock_irqrestore(&gsGpuUtilLock, ui32IRQFlags);
 			goto EXIT_ged_dvfs_run;
 		}
