@@ -16,6 +16,7 @@
 #endif
 
 #include <linux/slab.h>
+#include <linux/rcupdate.h>
 #include <linux/sched.h>
 
 #include <mt-plat/mtk_boot.h>
@@ -129,9 +130,98 @@ static unsigned int g_loading2_count;
 static unsigned int g_loading2_sum;
 static uint64_t g_LoadingTS_us;
 static DEFINE_SPINLOCK(load_info_lock);
+static DEFINE_SPINLOCK(a06_sampling_lock);
 
 /* A06-inspired history; opt-in, legacy utilization ABI unchanged. */
 static bool a06_weighted_loading = true;
+/* Private same-sample interval API; old util structure stays unchanged. */
+static bool a06_exact_sampling = true;
+module_param(a06_exact_sampling, bool, 0444);
+bool (*ged_dvfs_cal_gpu_sample_fp)(unsigned int *loading,
+	unsigned int *block, unsigned int *idle, void *util_ex, u64 *duration_ns);
+EXPORT_SYMBOL(ged_dvfs_cal_gpu_sample_fp);
+
+struct ged_a06_exact_sample {
+	u64 duration;
+	unsigned int active, three_d, ta, compute;
+};
+static struct ged_a06_exact_sample a06_exact_history[64];
+static unsigned int a06_exact_pos, a06_exact_count;
+static u64 a06_exact_end;
+
+/* Caller holds load_info_lock; never combine independently sampled data. */
+static void ged_a06_record_exact(u64 duration, u64 end, unsigned int active,
+	const void *util)
+{
+	struct ged_a06_exact_sample *sample;
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+	const struct GpuUtilization_Ex *ex = util;
+#endif
+
+	if (!duration || duration > 1000000000ULL || active > 100)
+		return;
+	if (end <= a06_exact_end ||
+		(a06_exact_end && end - a06_exact_end > 250000000ULL)) {
+		a06_exact_count = 0;
+		a06_exact_pos = 0;
+	}
+	sample = &a06_exact_history[a06_exact_pos++ %
+		ARRAY_SIZE(a06_exact_history)];
+	sample->duration = duration;
+	sample->active = active;
+	sample->three_d = sample->ta = sample->compute = 0;
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+	if (ex) {
+		sample->three_d = min(ex->util_3d, 100U);
+		sample->ta = min(ex->util_ta, 100U);
+		sample->compute = min(ex->util_compute, 100U);
+	}
+#endif
+	a06_exact_end = end;
+	if (a06_exact_count < ARRAY_SIZE(a06_exact_history))
+		a06_exact_count++;
+}
+
+static bool ged_a06_exact_loading(unsigned int *result, unsigned int mode)
+{
+	struct ged_a06_snapshot snapshot;
+	u64 now = ged_get_time(), remaining = 8000000ULL;
+	u64 weighted = 0, covered = 0, duration;
+	unsigned long flags;
+	unsigned int i, loading;
+	struct ged_a06_exact_sample *sample;
+
+	if (ged_a06_get_snapshot(&snapshot) && snapshot.valid &&
+		ged_a06_fresh(snapshot.queue, now, snapshot.target) &&
+		snapshot.target > 32000000ULL)
+		remaining = 16000000ULL;
+	spin_lock_irqsave(&load_info_lock, flags);
+	/* A sampler may have advanced the history while this query waited. */
+	now = ged_get_time();
+	if (now < a06_exact_end || now - a06_exact_end > 250000000ULL)
+		a06_exact_count = 0;
+	for (i = 0; i < a06_exact_count && remaining; i++) {
+		sample = &a06_exact_history[(a06_exact_pos - 1 - i) %
+			ARRAY_SIZE(a06_exact_history)];
+		duration = min(sample->duration, remaining);
+		loading = sample->active;
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+		if (mode == LOADING_MAX_3DTA_COM)
+			loading = min(max(sample->three_d, sample->ta) +
+				sample->compute, 100U);
+		else if (mode == LOADING_MAX_3DTA)
+			loading = max(sample->three_d, sample->ta);
+#endif
+		weighted += duration * loading;
+		covered += duration;
+		remaining -= duration;
+	}
+	spin_unlock_irqrestore(&load_info_lock, flags);
+	if (!covered)
+		return false;
+	*result = div64_u64(weighted, covered);
+	return true;
+}
 module_param(a06_weighted_loading, bool, 0444);
 struct ged_a06_load_sample {
 	u64 start, end;
@@ -413,6 +503,11 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 	typeof(ged_dvfs_cal_gpu_utilization_fp) cb =
 		READ_ONCE(ged_dvfs_cal_gpu_utilization_fp);
 #endif
+	typeof(ged_dvfs_cal_gpu_sample_fp) sample_cb;
+	bool sampled = false;
+	u64 duration_ns = 0;
+	unsigned long sample_flags;
+	void *sample_ex = NULL;
 	unsigned long long TS_us;
 	unsigned long long TS_base_us;
 	unsigned long long TS_p_on_us;
@@ -420,16 +515,48 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 	unsigned long ui32IRQFlags;
 
 #ifdef GED_ENABLE_DVFS_LOADING_MODE
-	if (cb) {
-		cb(pui32Loading, pui32Block,
-			pui32Idle, (void *) Util_Ex);
+	sample_ex = Util_Ex;
+#endif
+	if (a06_exact_sampling) {
+		/* Keep sample ordering and history insertion atomic across callers. */
+		spin_lock_irqsave(&a06_sampling_lock, sample_flags);
+		rcu_read_lock();
+		sample_cb = READ_ONCE(ged_dvfs_cal_gpu_sample_fp);
+		if (sample_cb)
+			sampled = sample_cb(pui32Loading, pui32Block, pui32Idle,
+				sample_ex, &duration_ns);
+		rcu_read_unlock();
+		if (sampled) {
+			spin_lock_irqsave(&load_info_lock, ui32IRQFlags);
+			if (duration_ns && duration_ns <= 1000000000ULL && pui32Loading)
+				ged_a06_record_exact(duration_ns, ged_get_time(),
+					*pui32Loading, sample_ex);
+			else {
+				a06_exact_count = 0;
+				a06_exact_pos = 0;
+				a06_exact_end = 0;
+			}
+			spin_unlock_irqrestore(&load_info_lock, ui32IRQFlags);
+		}
+		spin_unlock_irqrestore(&a06_sampling_lock, sample_flags);
+	}
+	if (sampled && (!duration_ns || duration_ns > 1000000000ULL)) {
+		/* The legacy callback owns a separate metrics baseline. Invalid
+		 * exact intervals must not freeze frame loading indefinitely.
+		 */
+		sampled = false;
+	}
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+	if (sampled || cb) {
+		if (!sampled)
+			cb(pui32Loading, pui32Block, pui32Idle, (void *) Util_Ex);
 
 		memcpy((void *)&g_Util_Ex, (void *)Util_Ex,
 			sizeof(struct GpuUtilization_Ex));
 #else
-	if (cb) {
-		cb(pui32Loading,
-			pui32Block, pui32Idle);
+	if (sampled || cb) {
+		if (!sampled)
+			cb(pui32Loading, pui32Block, pui32Idle);
 #endif
 		if (pui32Loading) {
 			ged_log_perf_trace_counter("gpu_loading",
@@ -458,6 +585,8 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 				if (*pui32Loading > 100)
 					oppLoading = 100;
 			}
+			if (!sampled)
+				a06_exact_count = 0;
 			ged_a06_record_loading(TS_base_us, TS_us, *pui32Loading);
 			g_LoadingTS_us = TS_us;
 			spin_unlock_irqrestore(&load_info_lock, ui32IRQFlags);
@@ -1502,14 +1631,23 @@ static bool ged_dvfs_policy(
 			ullWnd);
 #endif
 
+		if (a06_exact_sampling && a06_weighted_loading &&
 #ifdef GED_ENABLE_DVFS_LOADING_MODE
-		if (a06_weighted_loading && gx_dvfs_loading_mode == LOADING_ACTIVE)
+			ged_a06_exact_loading(&ui32GPULoading_avg, gx_dvfs_loading_mode)) {
 #else
-		if (a06_weighted_loading)
+			ged_a06_exact_loading(&ui32GPULoading_avg, 0)) {
 #endif
-			ui32GPULoading_avg = ged_a06_loading(ui32GPULoading);
-		else
-			ui32GPULoading_avg = _loading_avg(ui32GPULoading);
+			/* Exact duration and all legacy loading modes are covered. */
+		} else {
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+			if (a06_weighted_loading && gx_dvfs_loading_mode == LOADING_ACTIVE)
+#else
+			if (a06_weighted_loading)
+#endif
+				ui32GPULoading_avg = ged_a06_loading(ui32GPULoading);
+			else
+				ui32GPULoading_avg = _loading_avg(ui32GPULoading);
+		}
 		if (a06_bounded_steps) {
 			/* Donor defaults: ultra up 3, other moves one OPP. */
 			if (ui32GPULoading_avg >= 95)

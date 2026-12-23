@@ -17,6 +17,11 @@
 #include <ged_dvfs.h>
 
 #if IS_ENABLED(CONFIG_MTK_GPU_COMMON_DVFS)
+void mtk_common_gpu_sample_reset(void);
+bool mtk_common_cal_gpu_sample(unsigned int *, unsigned int *, unsigned int *,
+        void *, u64 *);
+extern bool (*ged_dvfs_cal_gpu_sample_fp)(unsigned int *, unsigned int *,
+        unsigned int *, void *, u64 *);
 #if IS_ENABLED(GED_ENABLE_DVFS_LOADING_MODE)
 void mtk_common_cal_gpu_utilization_ex(unsigned int *pui32Loading,
                                        unsigned int *pui32Block,

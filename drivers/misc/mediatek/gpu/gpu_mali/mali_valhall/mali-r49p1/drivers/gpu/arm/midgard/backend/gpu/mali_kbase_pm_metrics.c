@@ -328,8 +328,9 @@ static void kbase_pm_get_dvfs_utilisation_calc(struct kbase_device *kbdev, ktime
 
 #if defined(CONFIG_MALI_DEVFREQ) || defined(CONFIG_MALI_MIDGARD_DVFS) || \
 	defined(CONFIG_MTK_GPU_COMMON_DVFS)
-void kbase_pm_get_dvfs_metrics(struct kbase_device *kbdev, struct kbasep_pm_metrics *last,
-			       struct kbasep_pm_metrics *diff)
+void kbase_pm_get_dvfs_metrics_sample(struct kbase_device *kbdev,
+        struct kbasep_pm_metrics *last, struct kbasep_pm_metrics *diff,
+        u64 *sample_end_ns)
 {
 	struct kbasep_pm_metrics *cur = &kbdev->pm.backend.metrics.values;
 	unsigned long flags;
@@ -359,8 +360,15 @@ void kbase_pm_get_dvfs_metrics(struct kbase_device *kbdev, struct kbasep_pm_metr
 #endif
 
 	*last = *cur;
+	if (sample_end_ns)
+		*sample_end_ns = ktime_to_ns(kbdev->pm.backend.metrics.time_period_start);
 
 	spin_unlock_irqrestore(&kbdev->pm.backend.metrics.lock, flags);
+}
+void kbase_pm_get_dvfs_metrics(struct kbase_device *kbdev,
+        struct kbasep_pm_metrics *last, struct kbasep_pm_metrics *diff)
+{
+    kbase_pm_get_dvfs_metrics_sample(kbdev, last, diff, NULL);
 }
 KBASE_EXPORT_TEST_API(kbase_pm_get_dvfs_metrics);
 #endif

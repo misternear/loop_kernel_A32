@@ -202,7 +202,10 @@ int mtk_common_device_init(struct kbase_device *kbdev)
 		return -1;
 	}
 
-	rcu_assign_pointer(mali_kbdev, kbdev);
+#if IS_ENABLED(CONFIG_MTK_GPU_COMMON_DVFS)
+    mtk_common_gpu_sample_reset();
+#endif
+    rcu_assign_pointer(mali_kbdev, kbdev);
 
 #if IS_ENABLED(CONFIG_MTK_IOMMU_V2)
 	if (g_ion_device) {
@@ -215,6 +218,7 @@ int mtk_common_device_init(struct kbase_device *kbdev)
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_GPU_COMMON_DVFS)
+	WRITE_ONCE(ged_dvfs_cal_gpu_sample_fp, mtk_common_cal_gpu_sample);
 #if IS_ENABLED(GED_ENABLE_DVFS_LOADING_MODE)
 	WRITE_ONCE(ged_dvfs_cal_gpu_utilization_ex_fp, mtk_common_cal_gpu_utilization_ex);
 #else
@@ -244,6 +248,7 @@ void mtk_common_device_term(struct kbase_device *kbdev)
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_GPU_COMMON_DVFS)
+	WRITE_ONCE(ged_dvfs_cal_gpu_sample_fp, NULL);
 #if IS_ENABLED(GED_ENABLE_DVFS_LOADING_MODE)
 	WRITE_ONCE(ged_dvfs_cal_gpu_utilization_ex_fp, NULL);
 #else
