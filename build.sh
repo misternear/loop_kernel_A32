@@ -4,7 +4,7 @@
 # Configuration
 SRCDIR="$(pwd)"
 OUT_DIR="$SRCDIR/out"
-DEFCONFIG="a32_loop_defconfig"
+DEFCONFIG="a32_r49p1_proto_defconfig"
 
 # Paths to toolchains and tools
 ANYKERNEL_DIR="$HOME/git/kernel/AnyKernel3"
