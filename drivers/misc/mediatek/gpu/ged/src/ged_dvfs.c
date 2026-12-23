@@ -67,6 +67,9 @@ static unsigned int gpu_power;
 static unsigned int gpu_dvfs_enable;
 static unsigned int gpu_debug_enable;
 static unsigned int g_lb_down_count = 1;
+/* Do not reinterpret the legacy dvfs_step_mode bitfield. */
+static bool a06_bounded_steps = true;
+module_param(a06_bounded_steps, bool, 0444);
 #ifdef CONFIG_MTK_GPU_OPP_STATS_SUPPORT
 static struct GED_DVFS_OPP_STAT *g_aOppStat;
 static int g_num;
@@ -124,6 +127,62 @@ static unsigned int g_loading2_count;
 static unsigned int g_loading2_sum;
 static uint64_t g_LoadingTS_us;
 static DEFINE_SPINLOCK(load_info_lock);
+
+/* A06-inspired history; opt-in, legacy utilization ABI unchanged. */
+static bool a06_weighted_loading = true;
+module_param(a06_weighted_loading, bool, 0444);
+struct ged_a06_load_sample {
+	u64 start, end;
+	unsigned int loading;
+};
+static struct ged_a06_load_sample a06_history[64];
+static unsigned int a06_history_pos;
+
+/* Caller holds load_info_lock; timestamps use g_LoadingTS_us units. */
+static void ged_a06_record_loading(u64 start, u64 end, unsigned int loading)
+{
+	struct ged_a06_load_sample *sample;
+	u64 previous;
+
+	if (!a06_weighted_loading || end <= start || loading > 100)
+		return;
+	previous = a06_history[(a06_history_pos - 1) %
+		ARRAY_SIZE(a06_history)].end;
+	if (end < previous) {
+		memset(a06_history, 0, sizeof(a06_history));
+		a06_history_pos = 0;
+	} else {
+		start = max(start, previous);
+		if (end <= start)
+			return;
+	}
+	sample = &a06_history[a06_history_pos++ % ARRAY_SIZE(a06_history)];
+	sample->start = start;
+	sample->end = end;
+	sample->loading = loading;
+}
+
+static unsigned int ged_a06_loading(unsigned int current)
+{
+	u64 now = ged_get_time() >> 10;
+	u64 window = 8000000ULL >> 10;
+	u64 lower = now > window ? now - window : 0;
+	u64 weighted = 0, covered = 0, start, end;
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&load_info_lock, flags);
+	for (i = 0; i < ARRAY_SIZE(a06_history); i++) {
+		start = max(a06_history[i].start, lower);
+		end = min(a06_history[i].end, now);
+		if (end > start) {
+			weighted += (end - start) * a06_history[i].loading;
+			covered += end - start;
+		}
+	}
+	spin_unlock_irqrestore(&load_info_lock, flags);
+	return covered ? div64_u64(weighted, covered) : current;
+}
 
 static unsigned long g_policy_tar_freq;
 static int g_mode;
@@ -397,6 +456,7 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 				if (*pui32Loading > 100)
 					oppLoading = 100;
 			}
+			ged_a06_record_loading(TS_base_us, TS_us, *pui32Loading);
 			g_LoadingTS_us = TS_us;
 			spin_unlock_irqrestore(&load_info_lock, ui32IRQFlags);
 
@@ -1440,8 +1500,28 @@ static bool ged_dvfs_policy(
 			ullWnd);
 #endif
 
-		ui32GPULoading_avg = _loading_avg(ui32GPULoading);
-		if (ui32GPULoading >= 110 - gx_tb_dvfs_margin_cur
+#ifdef GED_ENABLE_DVFS_LOADING_MODE
+		if (a06_weighted_loading && gx_dvfs_loading_mode == LOADING_ACTIVE)
+#else
+		if (a06_weighted_loading)
+#endif
+			ui32GPULoading_avg = ged_a06_loading(ui32GPULoading);
+		else
+			ui32GPULoading_avg = _loading_avg(ui32GPULoading);
+		if (a06_bounded_steps) {
+			/* Donor defaults: ultra up 3, other moves one OPP. */
+			if (ui32GPULoading_avg >= 95)
+				i32NewFreqID -= 3;
+			else if (ui32GPULoading_avg < 20)
+				i32NewFreqID += 1;
+			else if (ui32GPULoading_avg >=
+				 loading_ud_table[ui32GPUFreq].up)
+				i32NewFreqID -= 1;
+			else if (ui32GPULoading_avg <=
+				 loading_ud_table[ui32GPUFreq].down)
+				i32NewFreqID += 1;
+			g_lb_down_count = 1;
+		} else if (ui32GPULoading >= 110 - gx_tb_dvfs_margin_cur
 		 || ui32GPULoading >= 96) {
 
 #ifdef GED_CONFIGURE_LOADING_BASE_DVFS_STEP
