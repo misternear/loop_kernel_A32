@@ -214,7 +214,7 @@ int disp_sync_find_fence_idx_by_addr(unsigned int session_id,
 unsigned int disp_sync_query_buf_info(unsigned int session_id,
 				      unsigned int timeline_id,
 				      unsigned int idx, unsigned long *mva,
-				      unsigned int *size);
+				      unsigned int *size, bool allow_small);
 unsigned int disp_sync_query_buf_info_nosync(unsigned int session_id,
 					     unsigned int timeline_id,
 					     unsigned int idx,

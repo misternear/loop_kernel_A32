@@ -38,6 +38,9 @@
 #include "ion_drv_priv.h"
 #include "mtk/mtk_ion.h"
 #include "mtk/ion_drv.h"
+#ifdef CONFIG_ARM64
+#include "ion_mm_heap.h"
+#endif
 
 //tablet
 #ifdef CONFIG_MTK_IOMMU
@@ -585,6 +588,80 @@ err:
 	       (*client->dbg_name) ? client->dbg_name : client->name);
 	ion_drv_put_kernel_handle(kernel_handle);
 	return ret;
+}
+
+/*
+ * One-shot normal display input only. The caller pins the handle; the lock
+ * keeps heap metadata and shared kernel mappings unchanged until unmap.
+ * Return zero only before cache maintenance, so fallback never repeats it.
+ */
+noinline int ion_mtk_try_invalidate_display_small(struct ion_client *client,
+		struct ion_handle *handle, size_t size)
+{
+#ifdef CONFIG_ARM64
+	struct ion_buffer *buffer = ion_handle_buffer(handle);
+	struct ion_mm_buffer_info *info;
+	struct sg_table *table;
+	struct scatterlist *sg;
+	struct page **pages = NULL;
+	unsigned int npages, used = 0, i, j;
+	pgprot_t prot;
+	void *va;
+	int ret = 0;
+
+	if (!size || size > 64UL * PAGE_SIZE || !IS_ALIGNED(size, PAGE_SIZE))
+		return 0;
+	npages = size >> PAGE_SHIFT;
+
+	mutex_lock(&buffer->lock);
+	if (size != buffer->size || buffer->kmap_cnt || buffer->vaddr ||
+	    buffer->heap->type != ION_HEAP_TYPE_MULTIMEDIA ||
+	    buffer->heap->id != ION_HEAP_TYPE_MULTIMEDIA ||
+	    !buffer->heap->ops ||
+	    buffer->heap->ops->map_kernel != ion_heap_map_kernel ||
+	    buffer->heap->ops->unmap_kernel != ion_heap_unmap_kernel)
+		goto out;
+	info = buffer->priv_virt;
+	if (!info || info->security)
+		goto out;
+	table = buffer->sg_table;
+	if (!table || !table->sgl || !table->nents || table->nents > npages)
+		goto out;
+
+	pages = kmalloc_array(npages, sizeof(*pages), GFP_NOWAIT | __GFP_NOWARN);
+	if (!pages)
+		goto out;
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		struct page *page = sg_page(sg);
+		unsigned int n = sg->length >> PAGE_SHIFT;
+
+		if (!page || sg->offset || !n || !IS_ALIGNED(sg->length, PAGE_SIZE) ||
+		    n > npages - used)
+			goto out;
+		for (j = 0; j < n; j++)
+			pages[used++] = nth_page(page, j);
+	}
+	if (used != npages)
+		goto out;
+
+	/* Match ion_heap_map_kernel's attributes; never publish this alias. */
+	prot = (buffer->flags & ION_FLAG_CACHED) ?
+		PAGE_KERNEL : pgprot_writecombine(PAGE_KERNEL);
+	va = vm_map_ram(pages, npages, NUMA_NO_NODE, prot);
+	if (!va)
+		goto out;
+	ret = __cache_sync_by_range(client, ION_CACHE_INVALID_BY_RANGE,
+				    (unsigned long)va, size, 1);
+	vm_unmap_ram(va, npages);
+	if (!ret)
+		ret = 1;
+out:
+	kfree(pages);
+	mutex_unlock(&buffer->lock);
+	return ret;
+#else
+	return 0;
+#endif
 }
 
 int ion_sys_copy_client_name(const char *src, char *dst)

@@ -260,6 +260,10 @@ struct ion_mm_data {
 /* Exported global variables */
 extern struct ion_device *g_ion_device;
 
+/* Kernel-internal: caller holds a real handle reference. */
+int ion_mtk_try_invalidate_display_small(struct ion_client *client,
+		struct ion_handle *handle, size_t size);
+
 /* Exported functions */
 long ion_kernel_ioctl(struct ion_client *client, unsigned int cmd,
 		      unsigned long arg);

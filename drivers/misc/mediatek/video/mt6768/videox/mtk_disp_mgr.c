@@ -768,9 +768,11 @@ static int input_config_preprocess(struct disp_frame_cfg_t *cfg)
 				(unsigned long)(cfg->input_cfg[i].src_phy_addr);
 			if (!dst_mva) {
 				disp_sync_query_buf_info(
-				session_id, layer_id,
-				(unsigned int)cfg->input_cfg[i].next_buff_idx,
-				&dst_mva, &dst_size);
+					session_id, layer_id,
+					(unsigned int)cfg->input_cfg[i].next_buff_idx,
+					&dst_mva, &dst_size,
+					DISP_SESSION_TYPE(session_id) == DISP_SESSION_PRIMARY &&
+					cfg->input_cfg[i].security == DISP_NORMAL_BUFFER);
 			}
 
 			cfg->input_cfg[i].src_phy_addr = (void *)dst_mva;

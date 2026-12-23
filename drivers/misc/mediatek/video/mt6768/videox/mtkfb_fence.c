@@ -1434,9 +1434,11 @@ unsigned int disp_sync_buf_cache_sync(unsigned int session_id,
 
 static unsigned int __disp_sync_query_buf_info(unsigned int session_id,
 	unsigned int timeline_id, unsigned int idx, unsigned long *mva,
-	unsigned int *size, int need_sync)
+	unsigned int *size, int need_sync, bool allow_small)
 {
 	struct mtkfb_fence_buf_info *buf = NULL;
+	struct ion_handle *hnd = NULL;
+	bool sync = false;
 	unsigned long dst_mva = 0;
 	uint32_t dst_size = 0;
 	struct disp_sync_info *layer_info = NULL;
@@ -1454,6 +1456,18 @@ static unsigned int __disp_sync_query_buf_info(unsigned int session_id,
 			/* use local variable here to avoid polluted pointer */
 			dst_mva = buf->mva;
 			dst_size = buf->size;
+			if (!dst_mva)
+				break;
+			buf->ts_create = sched_clock();
+			sync = need_sync && buf->cache_sync;
+#ifdef MTK_FB_ION_SUPPORT
+			/* Release can recycle this node as soon as we unlock. */
+			if (sync && ion_client && buf->hnd) {
+				hnd = ion_drv_get_handle(ion_client, 0, buf->hnd, 1);
+				if (IS_ERR(hnd))
+					hnd = NULL;
+			}
+#endif
 			break;
 		}
 	}
@@ -1462,19 +1476,32 @@ static unsigned int __disp_sync_query_buf_info(unsigned int session_id,
 	if (dst_mva != 0x0) {
 		*mva = dst_mva;
 		*size = dst_size;
-		buf->ts_create = sched_clock();
-		if (buf->cache_sync && need_sync) {
+		if (sync) {
 			dprec_logger_start(DPREC_LOGGER_DISPMGR_CACHE_SYNC,
-				(unsigned long)buf->hnd, buf->mva);
-			#if defined(MTK_FB_ION_SUPPORT)
-			mtkfb_ion_cache_flush(ion_client, buf->hnd,
-			buf->mva, buf->size);
-			#endif
+				(unsigned long)hnd, dst_mva);
+#ifdef MTK_FB_ION_SUPPORT
+			if (hnd) {
+				int ret = 0;
+
+				if (allow_small)
+					ret = ion_mtk_try_invalidate_display_small(
+							ion_client, hnd, dst_size);
+				if (!ret)
+					mtkfb_ion_cache_flush(ion_client, hnd,
+							      dst_mva, dst_size);
+				else if (ret < 0)
+					pr_info_ratelimited("display ION cache sync failed: %d\n", ret);
+			}
+#endif
 			dprec_logger_done(DPREC_LOGGER_DISPMGR_CACHE_SYNC,
-				(unsigned long)buf->hnd, buf->mva);
+				(unsigned long)hnd, dst_mva);
+#ifdef MTK_FB_ION_SUPPORT
+			if (hnd)
+				ion_drv_put_kernel_handle(hnd);
+#endif
 		}
 		MTKFB_FENCE_LOG("query buf mva: layer=%d, idx=%d, mva=0x%lx\n",
-				timeline_id, idx, buf->mva);
+				timeline_id, idx, dst_mva);
 	} else {
 		/* FIXME: non-ion buffer need cache sync here? */
 		DISPERR("cannot find this buf, session:%s%d, layer=%d,\n",
@@ -1490,10 +1517,10 @@ static unsigned int __disp_sync_query_buf_info(unsigned int session_id,
 
 unsigned int disp_sync_query_buf_info(unsigned int session_id,
 	unsigned int timeline_id, unsigned int idx, unsigned long *mva,
-	unsigned int *size)
+	unsigned int *size, bool allow_small)
 {
 	return __disp_sync_query_buf_info(session_id, timeline_id,
-		idx, mva, size, 1);
+		idx, mva, size, 1, allow_small);
 }
 
 unsigned int disp_sync_query_buf_info_nosync(unsigned int session_id,
@@ -1501,7 +1528,7 @@ unsigned int disp_sync_query_buf_info_nosync(unsigned int session_id,
 	unsigned int *size)
 {
 	return __disp_sync_query_buf_info(session_id, timeline_id,
-		idx, mva, size, 0);
+		idx, mva, size, 0, false);
 }
 
 int disp_sync_get_debug_info(char *stringbuf, int buf_len)
