@@ -20,7 +20,7 @@
 struct kbase_device *mtk_common_get_kbdev(void);
 
 bool mtk_common_pm_is_mfg_active(void);
-void mtk_common_pm_mfg_active(void);
+void mtk_common_pm_mfg_active(int resume_opp_idx);
 void mtk_common_pm_mfg_idle(void);
 
 int mtk_common_gpufreq_commit(int opp_idx);

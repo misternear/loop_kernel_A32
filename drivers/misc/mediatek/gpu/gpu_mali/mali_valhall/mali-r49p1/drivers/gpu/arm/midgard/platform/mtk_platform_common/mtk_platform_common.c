@@ -45,12 +45,15 @@ bool mtk_common_pm_is_mfg_active(void)
 	return mfg_powered;
 }
 
-void mtk_common_pm_mfg_active(void)
+void mtk_common_pm_mfg_active(int resume_opp_idx)
 {
 	mutex_lock(&mfg_pm_lock);
 	mfg_powered = true;
-	/* Apply any freq change that was requested while MFG was off so the
-	 * hardware OPP and GED's view of the current freq stay in sync. */
+	/* A newer off-state request takes priority over the saved resume OPP.
+	 * Select and apply once while serialized against new GED commits.
+	 */
+	if (mfg_pending_opp_idx < 0)
+		mfg_pending_opp_idx = resume_opp_idx;
 	if (mfg_pending_opp_idx >= 0) {
 #if defined(CONFIG_MACH_MT6768)
 		mt_gpufreq_target(mfg_pending_opp_idx, false);

@@ -251,7 +251,6 @@ static unsigned int g_low_batt_limited_idx;
 static unsigned int g_low_batt_limited_idx_lvl_0;
 static unsigned int g_low_batt_limited_idx_lvl_2;
 #endif /* ifdef MT_GPUFREQ_LOW_BATT_VOLT_PROTECT */
-static enum g_post_divider_power_enum g_cur_post_divider_power;
 static DEFINE_MUTEX(mt_gpufreq_lock);
 static DEFINE_MUTEX(mt_gpufreq_power_lock);
 static unsigned int g_limited_idx_array[NUMBER_OF_LIMITED_IDX] = { 0 };
@@ -299,6 +298,13 @@ unsigned int mt_gpufreq_target(unsigned int request_idx, bool is_real_idx)
 
 	mutex_lock(&mt_gpufreq_lock);
 
+	/* Reject invalid requests before relative index addition can wrap. */
+	if (request_idx >= g_max_opp_idx_num ||
+		(!is_real_idx && (g_segment_max_opp_idx >= g_max_opp_idx_num ||
+		request_idx >= g_max_opp_idx_num - g_segment_max_opp_idx))) {
+		mutex_unlock(&mt_gpufreq_lock);
+		return -EINVAL;
+	}
 	if (!is_real_idx)
 		target_idx = request_idx + g_segment_max_opp_idx;
 	else
@@ -339,20 +345,21 @@ unsigned int mt_gpufreq_target(unsigned int request_idx, bool is_real_idx)
 						 __func__, target_idx);
 	}
 
-	/* OPP freq is limited by Thermal/Power/PBM */
-	if (g_max_limited_idx != g_max_opp_idx_num) {
-		if (target_freq > g_opp_table[g_max_limited_idx].gpufreq_khz) {
-			gpufreq_pr_debug("@%s: target_idx: %d is limited to g_max_limited_idx: %d by Thermal/Power/PBM\n",
-							 __func__, target_idx, g_max_limited_idx);
-			target_idx = g_max_limited_idx;
-		}
-	}
-
 	/* If /proc/gpufreq/gpufreq_opp_freq fix OPP freq */
 	if (g_keep_opp_freq_state) {
 		gpufreq_pr_debug("@%s: target_idx: %d is limited to g_keep_opp_freq_idx: %d\n",
 						 __func__, target_idx, g_keep_opp_freq_idx);
 		target_idx = g_keep_opp_freq_idx;
+	}
+
+	/* OPP freq is limited by Thermal/Power/PBM */
+	if (g_max_limited_idx != g_max_opp_idx_num) {
+		if (g_opp_table[target_idx].gpufreq_khz >
+			g_opp_table[g_max_limited_idx].gpufreq_khz) {
+			gpufreq_pr_debug("@%s: target_idx: %d is limited to g_max_limited_idx: %d by Thermal/Power/PBM\n",
+							 __func__, target_idx, g_max_limited_idx);
+			target_idx = g_max_limited_idx;
+		}
 	}
 
 	/* keep index between g_segment_max_opp_idx - g_segment_min_opp_idx */
@@ -1471,6 +1478,7 @@ static ssize_t mt_gpufreq_opp_freq_proc_write(struct file *file,
 	if (kstrtouint(buf, 10, &value) == 0) {
 		if (value == 0) {
 			g_keep_opp_freq_state = false;
+			ret = 0;
 		} else {
 			for (i = g_segment_max_opp_idx;
 				 i <= g_segment_min_opp_idx; i++) {
@@ -2224,18 +2232,18 @@ static void __mt_gpufreq_set(unsigned int idx_old, unsigned int idx_new,
 	g_cur_opp_volt = volt_new;
 	g_cur_opp_vsram_volt = vsram_volt_new;
 
-	gpufreq_pr_debug("@%s: done idx: %d ---> %d, freq: %d ---> %d(%d), volt: %d ---> %d(%d), vsram_volt: %d ---> %d(%d)\n",
+	gpufreq_pr_debug("@%s: done idx: %d ---> %d, freq: %d ---> %d(pll-derived=%d), volt: %d ---> %d(%d), vsram_volt: %d ---> %d(%d)\n",
 					 __func__, idx_old, idx_new,
-				  freq_old, freq_new, mt_get_ckgen_freq(5),
+				  freq_old, freq_new, __mt_gpufreq_get_cur_freq(),
 					 volt_old, volt_new, __mt_gpufreq_get_cur_volt(),
 					 vsram_volt_old, vsram_volt_new,
 				  __mt_gpufreq_get_cur_vsram_volt());
 
 	ged_log_buf_print2(gpufreq_ged_log, GED_LOG_ATTR_TIME,
-					   "done idx: %d ---> %d, freq: %d ---> %d(%d) (GPUPLL_CON1 = 0x%x), volt: %d ---> %d(%d), vsram_volt: %d ---> %d(%d)\n\n",
+					   "done idx: %d ---> %d, freq: %d ---> %d(pll-derived=%d) (GPUPLL_CON1 = 0x%x), volt: %d ---> %d(%d), vsram_volt: %d ---> %d(%d)\n\n",
 					   idx_old, idx_new,
 					freq_old, freq_new,
-					mt_get_ckgen_freq(5), DRV_Reg32(GPUPLL_CON1),
+					__mt_gpufreq_get_cur_freq(), DRV_Reg32(GPUPLL_CON1),
 					   volt_old, volt_new, __mt_gpufreq_get_cur_volt(),
 					   vsram_volt_old, vsram_volt_new,
 					__mt_gpufreq_get_cur_vsram_volt());
@@ -2731,10 +2739,11 @@ static enum g_post_divider_power_enum __mt_gpufreq_get_post_divider_power(unsign
 	else if (freq < POST_DIV_4_MIN_FREQ)
 		post_divider_power = POST_DIV8;
 
-	if (g_cur_post_divider_power != post_divider_power) {
-		g_parking = true;
-		g_cur_post_divider_power = post_divider_power;
-	}
+	/* Decide from the live divider, including the first boot transition.
+	 * Do not publish a requested divider before hardware has changed.
+	 */
+	g_parking = ((DRV_Reg32(GPUPLL_CON1) >> POST_DIV_SHIFT) & 0x7)
+		!= post_divider_power;
 
 	gpufreq_pr_debug("@%s: freq = %d, post_divider_power = %d, g_parking = %d\n",
 					 __func__, freq, post_divider_power, g_parking);
@@ -3130,14 +3139,7 @@ static void __mt_gpufreq_set_initial(void)
 	/* default OPP index */
 	g_cur_opp_idx = g_segment_max_opp_idx;
 
-	/* set POST_DIVIDER initial value */
-	g_cur_post_divider_power =
-	__mt_gpufreq_get_post_divider_power(
-		g_opp_table[g_cur_opp_idx].gpufreq_khz, 0);
-	g_parking = false;
-
-	gpufreq_pr_debug("@%s: initial opp index = %d, g_cur_post_divider_power = %d\n",
-					 __func__, g_cur_opp_idx, g_cur_post_divider_power);
+	/* The first clock transition reads the live hardware divider. */
 
 	cur_vsram_volt = __mt_gpufreq_get_cur_vsram_volt();
 	cur_volt = __mt_gpufreq_get_cur_volt();

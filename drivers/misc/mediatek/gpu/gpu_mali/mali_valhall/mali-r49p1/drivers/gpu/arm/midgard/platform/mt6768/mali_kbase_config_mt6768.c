@@ -132,8 +132,7 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 #endif
 
 	/* Resume frequency before power off */
-	mtk_common_pm_mfg_active();
-	mtk_common_gpufreq_commit(g_curFreqID);
+	mtk_common_pm_mfg_active(g_curFreqID);
 
 #ifdef MT_GPUFREQ_SRAM_DEBUG
 	aee_rr_rec_gpu_dvfs_status(0x7 | (aee_rr_curr_gpu_dvfs_status() & 0xF0));

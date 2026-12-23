@@ -902,7 +902,7 @@ GED_ERROR ged_dvfs_um_commit(unsigned long gpu_tar_freq, bool bFallback)
 		for (i = 0; i <= i32MaxLevel; i++) {
 			gpu_freq = mt_gpufreq_get_freq_by_idx(i);
 
-			if (gpu_tar_freq >= gpu_freq) {
+			if (gpu_tar_freq > gpu_freq) {
 				if (i == 0)
 					ui32NewFreqID = 0;
 				else
@@ -1184,7 +1184,7 @@ static int ged_dvfs_fb_gpu_dvfs(int t_gpu, int t_gpu_target,
 
 		gpu_freq = mt_gpufreq_get_freq_by_idx(i);
 
-		if (gpu_freq_tar >= gpu_freq) {
+		if (gpu_freq_tar > gpu_freq) {
 			if (i == 0)
 				ui32NewFreqID = 0;
 			else
