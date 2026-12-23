@@ -281,7 +281,7 @@ static int fhctl_to_sspm_command(unsigned int cmd,
 		if (ret != 0)
 			FH_MSG(F2S_CMD_ERR_MSG(FH_DCTL_CMD_GENERAL_DFS),
 						ret, ack_data);
-		else if (ack_data < 0)
+		else if ((int)ack_data < 0)
 			FH_MSG(F2S_ACK_ERR_MSG(FH_DCTL_CMD_GENERAL_DFS),
 						ack_data);
 		break;
