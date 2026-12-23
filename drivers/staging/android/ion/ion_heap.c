@@ -22,9 +22,34 @@
 #include <linux/sched.h>
 #include <uapi/linux/sched/types.h>
 #include <linux/scatterlist.h>
+#include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include "ion.h"
 #include "ion_priv.h"
+
+/* Some heaps pad the last SG entry beyond the logical buffer length. */
+static bool ion_heap_small_vec_fits(struct sg_table *table, int npages)
+{
+	struct scatterlist *sg;
+	unsigned int i, remaining;
+
+	if (npages <= 0 || npages > 64 || !table || !table->sgl ||
+	    !table->nents || table->nents > npages)
+		return false;
+
+	remaining = npages;
+	for_each_sg(table->sgl, sg, table->nents, i) {
+		unsigned int count;
+
+		if (sg->offset || !sg->length || !sg_page(sg))
+			return false;
+		count = 1 + ((sg->length - 1) >> PAGE_SHIFT);
+		if (count > remaining)
+			return false;
+		remaining -= count;
+	}
+	return !remaining;
+}
 
 void *ion_heap_map_kernel(struct ion_heap *heap,
 			  struct ion_buffer *buffer)
@@ -35,14 +60,22 @@ void *ion_heap_map_kernel(struct ion_heap *heap,
 	pgprot_t pgprot;
 	struct sg_table *table = buffer->sg_table;
 	int npages = PAGE_ALIGN(buffer->size) / PAGE_SIZE;
-	struct page **pages = vmalloc(sizeof(struct page *) * npages);
-	struct page **tmp = pages;
+	struct page **pages = NULL;
+	struct page **tmp;
+
+	/* Avoid a second vmalloc mapping for a small, temporary page vector. */
+	if (ion_heap_small_vec_fits(table, npages))
+		pages = kmalloc_array(npages, sizeof(*pages),
+				      GFP_NOWAIT | __GFP_NOWARN);
+	if (!pages)
+		pages = vmalloc(sizeof(*pages) * npages);
 
 	if (!pages) {
 		IONMSG("%s vmalloc failed pages is null.\n", __func__);
 		return ERR_PTR(-ENOMEM);
 	}
 
+	tmp = pages;
 	if (buffer->flags & ION_FLAG_CACHED)
 		pgprot = PAGE_KERNEL;
 	else
@@ -57,7 +90,7 @@ void *ion_heap_map_kernel(struct ion_heap *heap,
 			*(tmp++) = page++;
 	}
 	vaddr = vmap(pages, npages, VM_MAP, pgprot);
-	vfree(pages);
+	kvfree(pages);
 
 	if (!vaddr) {
 		IONMSG("%s vmap failed vaddr is null.\n", __func__);
