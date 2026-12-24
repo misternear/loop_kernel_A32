@@ -610,6 +610,21 @@ bool blk_mq_complete_request_owned(struct request *rq)
 EXPORT_SYMBOL_GPL(blk_mq_complete_request_owned);
 #endif
 
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+/* One unregistered disposable-SD test only; no flag changes, no restart.
+ * The timer claims COMPLETE before calling the driver's timeout callback.
+ * Its callback can therefore still be blocked on the terminal lock while
+ * terminal.state reads LIVE. Check the original block deadline last.
+ */
+bool blk_mq_a32_write_window(struct request *rq)
+{
+	unsigned long f = READ_ONCE(rq->atomic_flags);
+
+	return (f & BIT(REQ_ATOM_STARTED)) && !(f & BIT(REQ_ATOM_COMPLETE)) &&
+		time_before(jiffies, READ_ONCE(rq->deadline));
+}
+#endif
+
 int blk_mq_request_started(struct request *rq)
 {
 	return test_bit(REQ_ATOM_STARTED, &rq->atomic_flags);

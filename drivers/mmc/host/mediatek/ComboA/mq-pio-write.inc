@@ -215,6 +215,23 @@ static bool a32_write_media(struct mmc_card *card, struct msdc_host *host,
 	return true;
 }
 
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+struct a32_cmd24_issue {
+	void __iomem *regs;
+	u32 arg;
+};
+
+static void a32_cmd24_issue_now(void *cookie)
+{
+	struct a32_cmd24_issue *cmd = cookie;
+	void __iomem *base = cmd->regs;
+
+	a32_pio_write_issued = true;
+	sdc_send_cmd(MMC_WRITE_BLOCK | BIT(7) | BIT(11) | BIT(13) |
+		     (PILOT_SECTOR << 16), cmd->arg);
+}
+#endif
+
 /* Exactly one freshly accepted CMD24, exactly 128 little-endian u32 PIO
  * data words, never more than the empty 128-byte FIFO can accept. Don't
  * feed any payload until a fresh successful R1 response was observed.
@@ -228,6 +245,9 @@ static int a32_write_cmd24(void __iomem *base, struct mmc_card *card,
 	unsigned int words = 0, i;
 	u32 checked_arg, checked_group;
 	bool ready = false, done = false;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	struct a32_cmd24_issue cmd = { .regs = base, .arg = arg };
+#endif
 
 	*safe_reject = false;
 	if (a32_write_geometry(card, sector, &checked_arg, &checked_group) ||
@@ -240,9 +260,14 @@ static int a32_write_cmd24(void __iomem *base, struct mmc_card *card,
 		return -EIO;
 	if (a32_pio_write_issued)
 		return -EPERM;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	if (!mmc_a32_write_commit(card, sector, a32_cmd24_issue_now, &cmd))
+		return -ECANCELED; /* no CMD24, no latch, no data */
+#else
 	a32_pio_write_issued = true;
 	sdc_send_cmd(MMC_WRITE_BLOCK | BIT(7) | BIT(11) | BIT(13) |
 		     (PILOT_SECTOR << 16), arg);
+#endif
 	for (;;) {
 		u32 flags = readl(MSDC_INT);
 		u32 fifo = readl(MSDC_FIFOCS);

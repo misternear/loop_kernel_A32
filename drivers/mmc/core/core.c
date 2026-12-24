@@ -1899,6 +1899,20 @@ static bool mmc_ctx_replace(struct mmc_claim_ctx *from, struct mmc_claim_ctx *to
 	return match;
 }
 
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+bool mmc_a32_write_ctx_locked(struct mmc_host *host, struct mmc_claim_ctx *ctx)
+{
+	bool owned;
+
+	lockdep_assert_held(&host->lock);
+	spin_lock(&mmc_ctx_owner_lock);
+	owned = host->claimed && !host->claimer && host->claim_cnt == 1 &&
+		mmc_ctx_owner == ctx;
+	spin_unlock(&mmc_ctx_owner_lock);
+	return owned;
+}
+#endif
+
 bool mmc_a32_ctx_claimed(struct mmc_card *card)
 {
 	struct mmc_host *host;
@@ -4288,9 +4302,33 @@ bool mmc_a32_pilot_host_selected(struct mmc_host *host)
  * permission. Never reinterpret a pre-existing stop as suspend prepare. */
 static void __maybe_unused mmc_a32_pilot_prepare_sleep(struct mmc_host *host)
 {
-	if (READ_ONCE(a32_pilot_pm_host) == host && !host->rescan_disable)
-		WRITE_ONCE(a32_pilot_prepare_host, host);
+	if (READ_ONCE(a32_pilot_pm_host) == host) {
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+		mmc_a32_scratch_close_epoch_locked(host);
+#endif
+		if (!host->rescan_disable)
+			WRITE_ONCE(a32_pilot_prepare_host, host);
+	}
 }
+
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+/* The bus shutdown callback cannot return an error. Close before cutting
+ * rescan/PM drain permission. Never power off an unretired write. This is
+ * deliberately non-interruptible and scoped to the external test host.
+ */
+void mmc_a32_scratch_shutdown_barrier(struct mmc_host *host)
+{
+	unsigned long flags;
+
+	if (READ_ONCE(a32_pilot_pm_host) != host)
+		return;
+	spin_lock_irqsave(&host->lock, flags);
+	mmc_a32_pilot_prepare_sleep(host);
+	WRITE_ONCE(host->rescan_disable, 1);
+	spin_unlock_irqrestore(&host->lock, flags);
+	mmc_a32_scratch_pm_wait(host, true);
+}
+#endif
 
 /* For stop/shutdown, revoke PM drain permission and close admission together. */
 void mmc_a32_pilot_stop_scan(struct mmc_host *host)
@@ -4299,6 +4337,9 @@ void mmc_a32_pilot_stop_scan(struct mmc_host *host)
 
 	if (READ_ONCE(a32_pilot_pm_host) != host)
 		return;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	mmc_a32_scratch_shutdown_barrier(host);
+#endif
 	spin_lock_irqsave(&host->lock, flags);
 	if (READ_ONCE(a32_pilot_prepare_host) == host)
 		WRITE_ONCE(a32_pilot_prepare_host, NULL);
@@ -4396,6 +4437,10 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 #endif
 		host->rescan_disable = 1;
 		spin_unlock_irqrestore(&host->lock, flags);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+		if (mmc_a32_scratch_pm_wait(host, false))
+			return notifier_from_errno(-EBUSY);
+#endif
 		cancel_delayed_work_sync(&host->detect);
 
 		if (!host->bus_ops)
@@ -4427,7 +4472,20 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
 	case PM_POST_RESTORE:
-
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+		/* Another notifier may have vetoed PREPARE before us. Do not
+		 * manufacture detect_change in the middle of a committed write.
+		 * Close under the same lock as issue, wait before publishing it.
+		 */
+		spin_lock_irqsave(&host->lock, flags);
+		if (READ_ONCE(a32_pilot_pm_host) == host) {
+			mmc_a32_pilot_prepare_sleep(host);
+			WRITE_ONCE(host->rescan_disable, 1);
+		}
+		spin_unlock_irqrestore(&host->lock, flags);
+		if (mmc_a32_scratch_pm_wait(host, false))
+			break; /* keep this uncertain host fenced; do not rescan */
+#endif
 		spin_lock_irqsave(&host->lock, flags);
 #ifdef CONFIG_MMC_A32_MQ_PILOT
 		if (mmc_a32_pilot_post_sleep(host)) {

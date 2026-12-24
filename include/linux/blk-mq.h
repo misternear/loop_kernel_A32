@@ -246,6 +246,9 @@ void blk_mq_delay_kick_requeue_list(struct request_queue *q, unsigned long msecs
 void blk_mq_complete_request(struct request *rq);
 #ifdef CONFIG_MMC_MQ_CONTEXT
 bool blk_mq_complete_request_owned(struct request *rq);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+bool blk_mq_a32_write_window(struct request *rq);
+#endif
 #endif
 
 bool blk_mq_queue_stopped(struct request_queue *q);

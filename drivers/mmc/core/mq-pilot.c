@@ -24,6 +24,9 @@ MODULE_PARM_DESC(sd_pilot_cid, "Exact disposable external SD CID for read-only A
 
 /* Block freeze/suspend and remove are serialized by the device core. */
 enum pilot_mode { PILOT_OPEN, PILOT_PAUSING, PILOT_DYING };
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+struct mmc_a32_scratch;
+#endif
 
 struct mmc_a32_pilot {
 	struct blk_mq_tag_set set;
@@ -37,6 +40,9 @@ struct mmc_a32_pilot {
 	bool media_failed; /* no further I/O until a new card instance */
 #ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
 	bool write_registered;
+#endif
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	struct mmc_a32_scratch *scratch;
 #endif
 };
 
@@ -128,13 +134,24 @@ static struct mmc_a32_pilot *pilot_of(struct request_queue *q)
 
 static void pilot_publish(struct request *rq)
 {
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	if (req_op(rq) != REQ_OP_READ)
+		return;
+#endif
 	pilot_copy_read(rq, pilot_of(rq->q)->stage);
 }
+
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+static void pilot_scratch_wake_fence(struct mmc_a32_pilot *p);
+#endif
 
 static void pilot_fence(struct mmc_a32_pilot *p)
 {
 	WRITE_ONCE(p->quarantined, true);
 	mmc_mq_claim_stop_begin(&p->claim);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	pilot_scratch_wake_fence(p);
+#endif
 	pr_err_ratelimited("mmc: external SD MQ pilot fenced; cold restart required\n");
 }
 
@@ -183,6 +200,16 @@ static blk_status_t pilot_queue_rq(struct blk_mq_hw_ctx *hctx,
 	int ret;
 	bool retired;
 
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	if (req_op(rq) == REQ_OP_WRITE)
+		return pilot_scratch_queue_rq(p, rq);
+	/* A private scratch arm is exclusive; no normal read is admitted
+	 * behind the armed writer, and no private scratch READ may map to
+	 * ordinary physical LBA zero.
+	 */
+	if (pilot_scratch_blocks_read(p, rq))
+		return BLK_STS_IOERR;
+#endif
 	if (!pilot_request_ok(rq, card))
 		return BLK_STS_IOERR;
 wait_without_claim:
@@ -342,6 +369,9 @@ int mmc_pilot_init(struct mmc_queue *mq)
 		goto free_stage;
 	mmc_mq_terminal_init(&p->term, &p->claim);
 	p->term.publish = pilot_publish;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	p->claim.released = pilot_scratch_released;
+#endif
 	p->set.ops = &pilot_ops;
 	p->set.queue_depth = 16; /* software tags, one hardware transfer */
 	p->set.nr_hw_queues = 1;
@@ -389,6 +419,14 @@ int mmc_pilot_pause(struct mmc_queue *mq)
 		return -EIO;
 	if (READ_ONCE(p->mode) == PILOT_PAUSING)
 		return 0;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	/* Close pending arms and drain any committed write, independently
+	 * of the sysfs caller; a quarantined device vetoes suspend.
+	 */
+	ret = pilot_scratch_pause(p);
+	if (ret)
+		return ret;
+#endif
 	WRITE_ONCE(p->mode, PILOT_PAUSING);
 	mmc_mq_claim_stop_begin(&p->claim);
 	blk_mq_quiesce_queue(mq->queue);
@@ -402,6 +440,21 @@ int mmc_pilot_pause(struct mmc_queue *mq)
 	return ret;
 }
 
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+void mmc_pilot_shutdown(struct mmc_queue *mq)
+{
+	struct mmc_a32_pilot *p = pilot_of(mq->queue);
+
+	if (mmc_pilot_pause(mq)) {
+		pilot_fence(p);
+		/* Cannot report veto from a void bus shutdown. Do not allow
+		 * power-down on unproven hardware retirement.
+		 */
+		wait_event(p->claim.drain, !READ_ONCE(p->quarantined));
+	}
+}
+#endif
+
 void mmc_pilot_resume(struct mmc_queue *mq)
 {
 	struct mmc_a32_pilot *p = pilot_of(mq->queue);
@@ -414,6 +467,9 @@ void mmc_pilot_resume(struct mmc_queue *mq)
 	}
 	WRITE_ONCE(p->mode, PILOT_OPEN);
 	blk_mq_unquiesce_queue(mq->queue);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	pilot_scratch_resume(p);
+#endif
 }
 
 /* Called in process context, before card PM is disabled. */
@@ -446,6 +502,12 @@ void mmc_pilot_remove(struct mmc_queue *mq, struct gendisk *disk)
 	if (disk->flags & GENHD_FL_UP)
 		del_gendisk(disk);
 	blk_cleanup_queue(q);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	/* Private unregistered disk owns one additional queue ref and
+	 * must outlive even a rejected request's final part0 accounting.
+	 */
+	pilot_scratch_cleanup(p);
+#endif
 	blk_mq_free_tag_set(&p->set);
 	free_page((unsigned long)p->stage);
 	mq->queue = NULL;

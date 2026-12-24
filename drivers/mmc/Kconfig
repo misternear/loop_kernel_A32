@@ -90,6 +90,18 @@ config MMC_A32_SD_WRITE_PATTERN
 	depends on MMC_A32_SD_WRITE_PILOT
 	default ""
 
+config MMC_A32_SD_MQ_WRITE_PILOT
+	bool "Experimental one-shot private block-MQ scratch write"
+	depends on MMC_A32_SD_WRITE_PILOT
+	default n
+	help
+	  Replaces the private direct host write arm with an exact kernel bio
+	  through the selected SD blk-mq scheduler/queue/terminal. A private
+	  unregistered one-sector disk maps logical 0 to the immutable saved
+	  physical LBA. Ordinary SD block writes stay rejected. No device
+	  node, mount, partition or arbitrary payload is exposed. Same one
+	  CMD24 per boot, checked programming retirement and guard readback.
+
 source "drivers/mmc/core/Kconfig"
 
 source "drivers/mmc/host/Kconfig"

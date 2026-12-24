@@ -43,6 +43,10 @@ static void mmc_mq_terminal_work(struct work_struct *work)
 		spin_lock_irqsave(&term->lock, flags);
 		term->state = MMC_TERM_FAILED;
 		spin_unlock_irqrestore(&term->lock, flags);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+		if (term->claim->released)
+			term->claim->released(term->claim->data, token, -EIO);
+#endif
 	}
 }
 

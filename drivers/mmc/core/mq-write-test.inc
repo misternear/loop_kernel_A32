@@ -21,6 +21,12 @@ static atomic_t a32_write_attempted = ATOMIC_INIT(0);
 static struct task_struct *a32_write_task;
 static struct mmc_a32_pilot *a32_write_owner;
 static u64 a32_write_token;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+static struct request *a32_write_rq;
+#define A32_WRITE_ARM_VERB "MQ-WRITE-ONCE"
+#else
+#define A32_WRITE_ARM_VERB "WRITE-ONCE"
+#endif
 
 /* This first probe targets the exact already-qualified SDSC card only.
  * No extension/cache enable command is present in this SD3.0 negotiation.
@@ -65,10 +71,18 @@ static bool pilot_write_config(u8 *original, u8 *guard, u8 *pattern)
 	    strlen(CONFIG_MMC_A32_SD_WRITE_GUARD_SHA256) != 64 ||
 	    strlen(CONFIG_MMC_A32_SD_WRITE_PATTERN) != 64)
 		return false;
-	return !hex2bin(original, CONFIG_MMC_A32_SD_WRITE_ORIGINAL_SHA256, 32) &&
-		!hex2bin(guard, CONFIG_MMC_A32_SD_WRITE_GUARD_SHA256, 32) &&
-		!hex2bin(pattern, CONFIG_MMC_A32_SD_WRITE_PATTERN, 32) &&
-		memchr_inv(pattern, 0, 32);
+	if (hex2bin(original, CONFIG_MMC_A32_SD_WRITE_ORIGINAL_SHA256, 32) ||
+	    hex2bin(guard, CONFIG_MMC_A32_SD_WRITE_GUARD_SHA256, 32) ||
+	    hex2bin(pattern, CONFIG_MMC_A32_SD_WRITE_PATTERN, 32))
+		return false;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	/* An independently approved restoration may specify all-zero bytes.
+	 * Immutable preimage and whole guard must still match; no no-op.
+	 */
+	return true;
+#else
+	return memchr_inv(pattern, 0, 32);
+#endif
 }
 
 static bool pilot_write_arm_matches(const char *buf, size_t count)
@@ -77,7 +91,7 @@ static bool pilot_write_arm_matches(const char *buf, size_t count)
 	size_t n;
 
 	n = scnprintf(expected, sizeof(expected),
-		      "WRITE-ONCE %s %d %s %s %s\n",
+		      A32_WRITE_ARM_VERB " %s %d %s %s %s\n",
 		      CONFIG_MMC_A32_MQ_PILOT_CID, CONFIG_MMC_A32_SD_WRITE_LBA,
 		      CONFIG_MMC_A32_SD_WRITE_ORIGINAL_SHA256,
 		      CONFIG_MMC_A32_SD_WRITE_GUARD_SHA256,
@@ -110,6 +124,20 @@ static bool pilot_write_owner(struct mmc_card *card, u32 sector, bool preissue)
 		(!preissue || !p->claim.stopping) &&
 		p->claim.token == READ_ONCE(a32_write_token);
 	spin_unlock_irqrestore(&p->claim.lock, flags);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	if (!owned)
+		return false;
+	/* PRE-issue permission requires the original live started MQ tag.
+	 * POST-issue ownership must persist if its original timeout wins.
+	 * No timer reset, requeue or new command is allowed.
+	 */
+	spin_lock_irqsave(&p->term.lock, flags);
+	owned = p->term.rq && p->term.rq == READ_ONCE(a32_write_rq) &&
+		p->term.token == READ_ONCE(a32_write_token) &&
+		(p->term.state == MMC_TERM_LIVE ||
+		 (!preissue && p->term.state == MMC_TERM_TIMER_OWNED));
+	spin_unlock_irqrestore(&p->term.lock, flags);
+#endif
 	return owned && mmc_a32_ctx_claimed(card);
 }
 
@@ -199,6 +227,10 @@ static int pilot_write_guard(struct mmc_a32_pilot *p, struct shash_desc *desc,
 	for (i = 0; i < A32_GUARD_SECTORS; i++) {
 		if (time_after_eq(jiffies, deadline))
 			return -ETIMEDOUT;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+		if (!after_write && READ_ONCE(p->term.state) != MMC_TERM_LIVE)
+			return -ETIMEDOUT;
+#endif
 		if (READ_ONCE(p->mode) == PILOT_DYING ||
 		    (!after_write && pilot_admission(p) != GATE_READY))
 			return -EBUSY;
@@ -227,6 +259,9 @@ static int pilot_write_guard(struct mmc_a32_pilot *p, struct shash_desc *desc,
 static int pilot_write_transaction(struct mmc_a32_pilot *p,
 				   struct shash_desc *desc, const u8 *original,
 				   const u8 *guard, const u8 *pattern,
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+				   struct request *rq,
+#endif
 				   u64 token, bool *retained)
 {
 	const u32 lba = CONFIG_MMC_A32_SD_WRITE_LBA;
@@ -234,10 +269,19 @@ static int pilot_write_transaction(struct mmc_a32_pilot *p,
 	u8 *before = p->stage, *payload = before + 512, *after = payload + 512;
 	u8 digest[32];
 	bool retired = false;
+#ifndef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
 	unsigned int i;
+#endif
 	int ret;
 
 	BUILD_BUG_ON(PAGE_SIZE < 3 * A32_WRITE_BYTES);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	/* The real validated MQ request payload was copied into staging
+	 * by the dispatch owner. Never synthesize it in the write handler.
+	 */
+	if (!rq || READ_ONCE(p->term.state) != MMC_TERM_LIVE)
+		return -ETIMEDOUT;
+#endif
 	if (pilot_admission(p) != GATE_READY || mmc_card_suspended(card) ||
 	    !pilot_write_identity(card) || !pilot_write_lba_ok(lba))
 		return -EBUSY;
@@ -250,8 +294,10 @@ static int pilot_write_transaction(struct mmc_a32_pilot *p,
 	ret = pilot_write_guard(p, desc, before, guard, after, false, retained);
 	if (ret)
 		return ret;
+#ifndef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
 	for (i = 0; i < A32_WRITE_BYTES; i += A32_WRITE_PATTERN_BYTES)
 		memcpy(payload + i, pattern, A32_WRITE_PATTERN_BYTES);
+#endif
 	if (!memcmp(before, payload, A32_WRITE_BYTES))
 		return -EINVAL;
 
@@ -261,6 +307,9 @@ static int pilot_write_transaction(struct mmc_a32_pilot *p,
 	 */
 	WRITE_ONCE(a32_write_task, current);
 	WRITE_ONCE(a32_write_token, token);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	WRITE_ONCE(a32_write_rq, rq);
+#endif
 	smp_store_release(&a32_write_owner, p);
 	if (!mmc_a32_write_sector_allowed(card, lba)) {
 		ret = -EBUSY;
@@ -273,12 +322,23 @@ static int pilot_write_transaction(struct mmc_a32_pilot *p,
 		if (!ret)
 			ret = -EIO;
 	}
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	/* The serialized final gate declined before touching ARG/CMD. For
+	 * this exact rejection with certified idle hardware, the medium has
+	 * not failed. The immutable arm is still consumed; no replay.
+	 */
+	if (ret && !(ret == -ECANCELED && retired))
+#else
 	if (ret)
+#endif
 		WRITE_ONCE(p->media_failed, true);
 unpublish:
 	smp_store_release(&a32_write_owner, NULL);
 	WRITE_ONCE(a32_write_task, NULL);
 	WRITE_ONCE(a32_write_token, 0);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	WRITE_ONCE(a32_write_rq, NULL);
+#endif
 	if (ret)
 		return ret;
 
@@ -294,6 +354,10 @@ unpublish:
 		WRITE_ONCE(p->media_failed, true);
 	return ret;
 }
+
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+#include "mq-write-scratch.inc"
+#else
 
 static ssize_t mq_write_once_store(struct device *dev,
 				   struct device_attribute *attr,
@@ -411,3 +475,5 @@ static void pilot_write_unregister(struct mmc_a32_pilot *p, struct gendisk *disk
 	if (p->write_registered)
 		device_remove_file(disk_to_dev(disk), &dev_attr_mq_write_once);
 }
+
+#endif /* CONFIG_MMC_A32_SD_MQ_WRITE_PILOT */

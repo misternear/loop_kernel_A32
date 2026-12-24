@@ -21,6 +21,13 @@ bool mmc_a32_pilot_host_selected(struct mmc_host *host);
 void msdc_mq_pio_note_selected(struct mmc_host *host);
 /* Only the consumed core-private, exact task/card/sector/token may issue. */
 bool mmc_a32_write_sector_allowed(struct mmc_card *card, u32 sector);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+/* issue() may only latch this one command and write its ARG/CMD MMIO.
+ * Never sleep, take another lock, rescan or access GPIO in the callback.
+ */
+bool mmc_a32_write_commit(struct mmc_card *card, u32 sector,
+			  void (*issue)(void *), void *arg);
+#endif
 /* Post-CMD24 ownership is not revoked by ordinary PM/stop admission. */
 bool mmc_a32_write_sector_owned(struct mmc_card *card, u32 sector);
 /* On !retired the caller must retain claim, staging and PM pins. */

@@ -13,6 +13,18 @@ static void mmc_mq_claim_release_work(struct work_struct *work)
 	int ret = mmc_put_card_ctx(&claim->ctx);
 
 	spin_lock_irqsave(&claim->lock, flags);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	/* No next token while RELEASING. This receipt cannot precede either
+	 * of the original card/parent PM puts in mmc_put_card_ctx().
+	 */
+	if (claim->released) {
+		u64 token = claim->token;
+
+		spin_unlock_irqrestore(&claim->lock, flags);
+		claim->released(claim->data, token, ret);
+		spin_lock_irqsave(&claim->lock, flags);
+	}
+#endif
 	claim->error = ret;
 	claim->state = ret ? MMC_MQ_FAILED : MMC_MQ_IDLE;
 	kick = !claim->stopping;
@@ -42,6 +54,9 @@ int mmc_mq_claim_init(struct mmc_mq_claim *claim, struct mmc_card *card,
 	claim->stopping = false;
 	claim->token = 0;
 	claim->error = 0;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	claim->released = NULL;
+#endif
 	claim->kick = kick;
 	claim->data = data;
 	return 0;

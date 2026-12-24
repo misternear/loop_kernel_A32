@@ -30,6 +30,9 @@ struct mmc_mq_claim {
 	bool stopping;
 	u64 token;
 	int error;
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+	void (*released)(void *data, u64 token, int error);
+#endif
 	void (*kick)(void *data);
 	void *data;
 };

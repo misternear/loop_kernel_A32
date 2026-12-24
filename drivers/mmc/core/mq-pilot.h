@@ -7,6 +7,9 @@
 int mmc_pilot_select(struct mmc_card *card);
 int mmc_pilot_init(struct mmc_queue *mq);
 int mmc_pilot_pause(struct mmc_queue *mq);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+void mmc_pilot_shutdown(struct mmc_queue *mq);
+#endif
 void mmc_pilot_resume(struct mmc_queue *mq);
 void mmc_pilot_remove(struct mmc_queue *mq, struct gendisk *disk);
 bool mmc_pilot_disk(struct mmc_queue *mq);

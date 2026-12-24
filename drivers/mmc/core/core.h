@@ -39,6 +39,12 @@ void mmc_a32_pilot_pm_unbind(struct mmc_card *card);
 void mmc_a32_pilot_stop_scan(struct mmc_host *host);
 #ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
 bool mmc_a32_pilot_host_selected(struct mmc_host *host);
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+bool mmc_a32_write_ctx_locked(struct mmc_host *host, struct mmc_claim_ctx *ctx);
+void mmc_a32_scratch_close_epoch_locked(struct mmc_host *host);
+int mmc_a32_scratch_pm_wait(struct mmc_host *host, bool shutdown);
+void mmc_a32_scratch_shutdown_barrier(struct mmc_host *host);
+#endif
 #endif
 #else
 static inline int mmc_a32_pilot_pm_bind(struct mmc_card *card) { return 0; }

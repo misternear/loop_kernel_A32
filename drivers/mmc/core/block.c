@@ -5099,7 +5099,11 @@ static void mmc_blk_shutdown(struct mmc_card *card)
 	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
 
 	if (md && mmc_pilot_disk(&md->queue)) {
+#ifdef CONFIG_MMC_A32_SD_MQ_WRITE_PILOT
+		mmc_pilot_shutdown(&md->queue);
+#else
 		mmc_pilot_pause(&md->queue);
+#endif
 		return;
 	}
 #ifdef CONFIG_MTK_EMMC_HW_CQ
