@@ -26,6 +26,70 @@ config MMC_SUPPORT_STLOG
 
 if MMC
 
+# Internal context ownership prerequisite. Production remains default-off.
+config MMC_MQ_CONTEXT
+	bool
+	depends on BLOCK
+	default n
+
+config MMC_A32_MQ_PILOT
+	bool "Experimental A32 read-only removable SD blk-mq pilot"
+	depends on MMC=y && BLOCK && MMC_BLOCK=y && MMC_MTK_PRO=y
+	depends on MACH_MT6768 && ARM64_4K_PAGES && MTK_EMMC_HW_CQ
+	depends on !MTK_EMMC_CQ_SUPPORT
+	select MMC_MQ_CONTEXT
+	default n
+	help
+	  Test-only: one explicitly identified disposable external SD card,
+	  using PIO reads (CMD16 for SDSC, then CMD17). No internal eMMC,
+	  writes, partition scans or legacy raw-command ioctls.
+	  Requires an exact external card CID (below or mmcblk.sd_pilot_cid=).
+	  If host retirement cannot be proven the pilot is fenced until
+	  power cycle; unbind may block. Do not enable on a daily driver.
+
+config MMC_A32_MQ_PILOT_CID
+	string "External test card CID (32 hex digits, empty for no selection)"
+	depends on MMC_A32_MQ_PILOT
+	default ""
+	help
+	  For an isolated test boot only. Empty leaves all cards on legacy
+	  unless the bootloader supplies the exact mmcblk.sd_pilot_cid=.
+
+config MMC_A32_SD_WRITE_PILOT
+	bool "Experimental one-shot disposable SD host programming test"
+	depends on MMC_A32_MQ_PILOT && CRYPTO_SHA256=y
+	default n
+	help
+	  Test-only, fixed original CID/CSD/SCR and one dedicated 512-byte
+	  sacrificial sector. Keeps every published block device read-only.
+	  No ordinary block write, discard, flush or raw command is enabled.
+	  Requires separately verified external backup and runtime arm.
+	  Never auto-replays an uncertain write. May quarantine until reboot.
+
+config MMC_A32_SD_WRITE_LBA
+	int "Exact reserved external SD sector"
+	depends on MMC_A32_SD_WRITE_PILOT
+	range -1 3862527
+	default -1
+	help
+	  Default -1 disables the write endpoint. Set only the exact
+	  independently approved raw sector on the disposable SD.
+
+config MMC_A32_SD_WRITE_ORIGINAL_SHA256
+	string "Expected SHA256 of the saved original sector (64 hex)"
+	depends on MMC_A32_SD_WRITE_PILOT
+	default ""
+
+config MMC_A32_SD_WRITE_GUARD_SHA256
+	string "Expected SHA256 of saved 12 KiB guard (64 hex)"
+	depends on MMC_A32_SD_WRITE_PILOT
+	default ""
+
+config MMC_A32_SD_WRITE_PATTERN
+	string "Immutable 32-byte hex pattern repeated to 512 bytes"
+	depends on MMC_A32_SD_WRITE_PILOT
+	default ""
+
 source "drivers/mmc/core/Kconfig"
 
 source "drivers/mmc/host/Kconfig"

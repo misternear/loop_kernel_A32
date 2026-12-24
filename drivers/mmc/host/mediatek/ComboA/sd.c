@@ -18,6 +18,10 @@
 #define pr_fmt(fmt) "["KBUILD_MODNAME"]" fmt
 
 #include <linux/sched.h>
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+struct msdc_host;
+static bool a32_write_pm_blocked(struct msdc_host *host);
+#endif
 #include <generated/autoconf.h>
 #include <linux/module.h>
 #include <linux/moduleparam.h>
@@ -1078,6 +1082,10 @@ static void msdc_card_reset(struct mmc_host *mmc)
 {
 	struct msdc_host *host = mmc_priv(mmc);
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host))
+		return;
+#endif
 	pr_notice("XXX msdc%d reset card\n", host->id);
 
 	if (mmc->caps & MMC_CAP_HW_RESET) {
@@ -4202,6 +4210,10 @@ int msdc_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	struct msdc_host *host = mmc_priv(mmc);
 	int ret = 0;
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host))
+		return -EIO;
+#endif
 	/* SDIO3.0+ need disable retune, othrewise
 	 * mmc may tune SDR104 when device in DDR208 mode
 	 * and autok error when mode incorrect.
@@ -4254,6 +4266,15 @@ static void msdc_ops_request(struct mmc_host *mmc, struct mmc_request *mrq)
 	bool cq_host_en = false;
 #endif
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host)) {
+		mrq->cmd->error = -EIO;
+		if (mrq->data)
+			mrq->data->error = -EIO;
+		mmc_request_done(mmc, mrq);
+		return;
+	}
+#endif
 	if ((host->hw->host_function == MSDC_SDIO) &&
 	    !(host->trans_lock.active))
 		__pm_stay_awake(&host->trans_lock);
@@ -4336,6 +4357,10 @@ void msdc_ops_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct msdc_host *host = mmc_priv(mmc);
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host))
+		return;
+#endif
 	spin_lock(&host->lock);
 
 	/*
@@ -4459,6 +4484,10 @@ static int msdc_ops_get_ro(struct mmc_host *mmc)
 	unsigned long flags;
 	int ro = 0;
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host))
+		return 1;
+#endif
 	if (host->hw->flags & MSDC_WP_PIN_EN)
 		ro = (MSDC_READ32(MSDC_PS) >> 31);
 
@@ -4570,6 +4599,10 @@ static int msdc_ops_switch_volt(struct mmc_host *mmc, struct mmc_ios *ios)
 	void __iomem *base = host->base;
 	unsigned int status = 0;
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host))
+		return -EIO;
+#endif
 	if (host->hw->host_function == MSDC_EMMC)
 		return 0;
 	if (host->hw->host_function == MSDC_SD && !host->power_switch)
@@ -4616,6 +4649,10 @@ static int msdc_card_busy(struct mmc_host *mmc)
 	void __iomem *base = host->base;
 	u32 status;
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_blocked(host))
+		return 1;
+#endif
 	if (host->block_bad_card)
 		return 0;
 
@@ -4753,6 +4790,13 @@ static struct mmc_host_ops mt_msdc_ops = {
 	.prepare_hs400_tuning          = msdc_prepare_hs400_tuning,
 	.remove_bad_sdcard	       = msdc_ops_set_bad_card_and_remove,
 };
+
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+#include "mq-pio.inc"
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+#include "mq-pio-write.inc"
+#endif
+#endif
 
 static void msdc_irq_cmd_complete(struct msdc_host *host)
 {
@@ -5278,6 +5322,21 @@ static int msdc_drv_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	/* Only the unique physical external slot has any pilot state. */
+	if (a32_pio_slot(host)) {
+		host->pdev = pdev; /* legacy remove path expects this pointer */
+		mutex_lock(&a32_pio_lock);
+		a32_pio_used = a32_pio_unretired = false;
+		a32_pio_removing = a32_pio_fenced = a32_pio_pm_off = false;
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+		a32_pio_clk_failed = a32_pio_clk_irq_off = false;
+		a32_pio_pm_managed_latched = false;
+		/* Do not reset the boot-wide one-shot write-issued latch. */
+#endif
+		mutex_unlock(&a32_pio_lock);
+	}
+#endif
 	base = host->base;
 	hw = host->hw;
 
@@ -5522,14 +5581,85 @@ release:
 	return ret;
 }
 
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+/* Only after an external-slot pilot command. The device core ignores an
+ * errno from platform ->remove, so returning on a failed resume would
+ * release devres beneath an unretired host. Park that unbind if needed;
+ * no card command is issued and no unclocked MMIO is attempted.
+ */
+static void a32_pio_remove_active(struct platform_device *pdev,
+				  struct msdc_host *host)
+{
+	int ret;
+
+	for (;;) {
+		ret = pm_runtime_get_sync(&pdev->dev);
+		if (ret >= 0) {
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+			/* PM core can report active after failed system resume.
+			 * Don't proceed with unpowered teardown or held IRQ.
+			 */
+			if (a32_write_pm_blocked(host) ||
+			    READ_ONCE(a32_pio_clk_irq_off))
+				ret = -EIO;
+			else
+#endif
+				break;
+		}
+		pm_runtime_put_noidle(&pdev->dev);
+		dev_err_ratelimited(&pdev->dev,
+			"MQ pilot: platform unbind waiting for powered host: %d\n",
+			ret);
+		msleep(1000);
+	}
+	/* Stop rescan, card and queue before cancelling controller ownership.
+	 * A quarantined queue deliberately does not release the host claim.
+	 */
+	mmc_remove_host(host->mmc);
+	if (READ_ONCE(mtk_msdc_host[host->id]) == host)
+		WRITE_ONCE(mtk_msdc_host[host->id], NULL);
+	free_irq(host->irq, host);
+	cancel_delayed_work_sync(&host->work_init);
+	cancel_delayed_work_sync(&host->data_timeout_work);
+	cancel_delayed_work_sync(&host->remove_card);
+	cancel_delayed_work_sync(&host->set_vcore_workq);
+	msdc_deinit_hw(host); /* IRQ released, parent PM reference still held */
+}
+#endif
+
 /* 4 device share one driver, using "drvdata" to show difference */
 static int msdc_drv_remove(struct platform_device *pdev)
 {
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	bool pilot_drain = false;
+#endif
+	struct device *dma_dev = NULL;
 	struct msdc_host *host;
 	struct resource *mem;
 
 	host = dev_get_drvdata(&pdev->dev);
 
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	if (a32_pio_slot(host)) {
+		mutex_lock(&a32_pio_lock);
+		pilot_drain = a32_pio_used;
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+		if (a32_write_pm_managed(host)) {
+			a32_write_latch_selected(host);
+			pilot_drain = true;
+		}
+#endif
+		WRITE_ONCE(a32_pio_removing, true);
+		mutex_unlock(&a32_pio_lock);
+		/* If a pilot owner is quarantined, do not gate clocks or free
+		 * buffers ahead of the child queue's actual removal/drain.
+		 */
+		if (pilot_drain) {
+			a32_pio_remove_active(pdev, host);
+			dma_dev = &pdev->dev;
+		}
+	}
+#endif
 	ERR_MSG("msdc_drv_remove");
 
 #ifndef FPGA_PLATFORM
@@ -5557,14 +5687,31 @@ static int msdc_drv_remove(struct platform_device *pdev)
 	if (host->vcore_opp != -1)
 		pm_qos_remove_request(host->req_vcore);
 	pm_runtime_disable(&pdev->dev);
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	if (pilot_drain)
+		pm_runtime_put_noidle(&pdev->dev);
+	else
+		mmc_remove_host(host->mmc);
+#else
 	mmc_remove_host(host->mmc);
+#endif
 
-	dma_free_coherent(NULL, MAX_GPD_NUM * sizeof(struct gpd_t),
+	dma_free_coherent(dma_dev, MAX_GPD_NUM * sizeof(struct gpd_t),
 		host->dma.gpd, host->dma.gpd_addr);
-	dma_free_coherent(NULL, MAX_BD_NUM * sizeof(struct bd_t),
+	dma_free_coherent(dma_dev, MAX_BD_NUM * sizeof(struct bd_t),
 		host->dma.bd, host->dma.bd_addr);
 	kfree(host->pio_kaddr);
 
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	if (pilot_drain) {
+		/* MT6768 acquired this with of_iomap, not request_mem_region. */
+		dev_set_drvdata(&pdev->dev, NULL);
+		iounmap(host->base);
+		kfree(host->hw);
+		mmc_free_host(host->mmc);
+		return 0;
+	}
+#endif
 	mem = platform_get_resource(pdev, IORESOURCE_MEM, 0);
 
 	if (mem)
@@ -5579,6 +5726,28 @@ static int msdc_drv_remove(struct platform_device *pdev)
 static int msdc_runtime_suspend(struct device *dev)
 {
 	struct msdc_host *host = dev_get_drvdata(dev);
+
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	if (a32_pio_slot(host)) {
+		mutex_lock(&a32_pio_lock);
+		if (a32_pio_unretired
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+		    || a32_pio_clk_failed
+#endif
+		    ) {
+			mutex_unlock(&a32_pio_lock);
+			return -EBUSY;
+		}
+		WRITE_ONCE(a32_pio_pm_off, true);
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+		if (a32_write_pm_managed(host)) {
+			a32_write_latch_selected(host);
+			a32_write_hold_irq(host);
+		}
+#endif
+		mutex_unlock(&a32_pio_lock);
+	}
+#endif
 
 	clk_disable_unprepare(host->clk_ctl);
 	if (host->aes_clk_ctl)
@@ -5615,6 +5784,37 @@ static int msdc_runtime_resume(struct device *dev)
 	if (host->vcore_opp != -1)
 		pm_qos_update_request(host->req_vcore, host->vcore_opp);
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (a32_write_pm_managed(host)) {
+		int ret;
+
+		mutex_lock(&a32_pio_lock);
+		a32_write_latch_selected(host);
+		a32_write_hold_irq(host);
+		/* IRQ, private PIO and normal MMC core callbacks cannot access
+		 * clock-gated controller registers during failed resume.
+		 */
+		WRITE_ONCE(a32_pio_clk_failed, true);
+		ret = a32_write_resume_clocks(host);
+		if (ret) {
+			WRITE_ONCE(a32_pio_pm_off, true);
+			WRITE_ONCE(a32_pio_fenced, true);
+			mutex_unlock(&a32_pio_lock);
+			pm_qos_update_request(&host->msdc_pm_qos_req,
+				PM_QOS_DEFAULT_VALUE);
+			if (host->vcore_opp != -1)
+				pm_qos_update_request(host->req_vcore,
+					PM_QOS_VCORE_OPP_DEFAULT_VALUE);
+			dev_err(dev, "MQ SD: clock resume failed: %d, slot fenced\n", ret);
+			return ret;
+		}
+		WRITE_ONCE(a32_pio_clk_failed, false);
+		WRITE_ONCE(a32_pio_pm_off, false);
+		a32_write_release_irq(host);
+		mutex_unlock(&a32_pio_lock);
+		return 0; /* Physical SD-only; no crypto setup. */
+	}
+#endif
 	if (host->new_rx_clk_ctl)
 		(void)clk_prepare_enable(host->new_rx_clk_ctl);
 	if (host->src_hclk_ctl)
@@ -5642,6 +5842,13 @@ static int msdc_runtime_resume(struct device *dev)
 		arm_smccc_smc(MTK_SIP_KERNEL_HW_FDE_MSDC_CTL,
 			1, 4, 1, 0, 0, 0, 0, &smccc_res);
 
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	if (a32_pio_slot(host)) {
+		mutex_lock(&a32_pio_lock);
+		a32_pio_pm_off = false;
+		mutex_unlock(&a32_pio_lock);
+	}
+#endif
 	return 0;
 }
 

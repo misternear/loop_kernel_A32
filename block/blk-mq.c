@@ -592,6 +592,24 @@ void blk_mq_complete_request(struct request *rq)
 }
 EXPORT_SYMBOL(blk_mq_complete_request);
 
+#ifdef CONFIG_MMC_MQ_CONTEXT
+/*
+ * Complete a request whose timer has already claimed COMPLETE and whose
+ * timeout callback returned NOT_HANDLED. The caller must have exclusive
+ * terminal ownership, including proof that hardware has retired. Never
+ * use this to resolve arbitrary races or to complete a request twice.
+ */
+bool blk_mq_complete_request_owned(struct request *rq)
+{
+	if (WARN_ON_ONCE(!test_bit(REQ_ATOM_STARTED, &rq->atomic_flags) ||
+			 !test_bit(REQ_ATOM_COMPLETE, &rq->atomic_flags)))
+		return false;
+	__blk_mq_complete_request(rq);
+	return true;
+}
+EXPORT_SYMBOL_GPL(blk_mq_complete_request_owned);
+#endif
+
 int blk_mq_request_started(struct request *rq)
 {
 	return test_bit(REQ_ATOM_STARTED, &rq->atomic_flags);

@@ -13,6 +13,10 @@
 
 #include <linux/delay.h>
 #include <linux/sched.h>
+#include <linux/mmc/host.h>
+#ifdef CONFIG_MMC_MQ_CONTEXT
+#include <linux/mutex.h>
+#endif
 
 #include "mmc_crypto.h"
 
@@ -24,9 +28,23 @@
 
 struct mmc_host;
 struct mmc_card;
+struct mmc_claim_ctx;
 struct mmc_request;
 
 #define MMC_CMD_RETRIES        3
+
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+int mmc_a32_pilot_pm_bind(struct mmc_card *card);
+void mmc_a32_pilot_pm_unbind(struct mmc_card *card);
+void mmc_a32_pilot_stop_scan(struct mmc_host *host);
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+bool mmc_a32_pilot_host_selected(struct mmc_host *host);
+#endif
+#else
+static inline int mmc_a32_pilot_pm_bind(struct mmc_card *card) { return 0; }
+static inline void mmc_a32_pilot_pm_unbind(struct mmc_card *card) { }
+static inline void mmc_a32_pilot_stop_scan(struct mmc_host *host) { }
+#endif
 
 struct mmc_bus_ops {
 	void (*remove)(struct mmc_host *);
@@ -144,6 +162,38 @@ void mmc_cmdq_up_rwsem(struct mmc_host *host);
 int mmc_cmdq_down_rwsem(struct mmc_host *host, struct request *rq);
 #endif
 
+/**
+ *	mmc_pre_req - Prepare for a new request
+ *	@host: MMC host to prepare command
+ *	@mrq: MMC request to prepare for
+ *
+ *	mmc_pre_req() is called in prior to mmc_start_req() to let
+ *	host prepare for the new request. Preparation of a request may be
+ *	performed while another request is running on the host.
+ */
+static inline void mmc_pre_req(struct mmc_host *host,
+			       struct mmc_request *mrq)
+{
+	if (host->ops->pre_req)
+		host->ops->pre_req(host, mrq);
+}
+
+/**
+ *	mmc_post_req - Post process a completed request
+ *	@host: MMC host to post process command
+ *	@mrq: MMC request to post process for
+ *	@err: Error, if non zero, clean up any resources made in pre_req
+ *
+ *	Let the host post process a completed request. Post processing of
+ *	a request may be performed while another reuqest is running.
+ */
+static inline void mmc_post_req(struct mmc_host *host,
+				struct mmc_request *mrq, int err)
+{
+	if (host->ops->post_req)
+		host->ops->post_req(host, mrq, err);
+}
+
 struct mmc_async_req *mmc_start_areq(struct mmc_host *host,
 				     struct mmc_async_req *areq,
 				     enum mmc_blk_status *ret_stat);
@@ -168,6 +218,32 @@ void mmc_release_host(struct mmc_host *host);
 void mmc_get_card(struct mmc_card *card);
 void mmc_put_card(struct mmc_card *card);
 int mmc_try_claim_host(struct mmc_host *host, unsigned int delay);
+
+#ifdef CONFIG_MMC_MQ_CONTEXT
+/*
+ * One claim per queue, valid from first issue to final completion. Each
+ * get/put takes and releases this mutex in its own task; host ownership
+ * is keyed by the context, not by the submitting task. The queue must
+ * drain and put the context before destroying it or detaching the card.
+ */
+struct mmc_claim_ctx {
+	struct mutex lock;
+	struct mmc_card *card;
+	bool active;
+};
+
+static inline void mmc_claim_ctx_init(struct mmc_claim_ctx *ctx,
+				     struct mmc_card *card)
+{
+	mutex_init(&ctx->lock);
+	ctx->card = card;
+	ctx->active = false;
+}
+
+bool mmc_a32_ctx_claimed(struct mmc_card *card);
+int mmc_get_card_ctx(struct mmc_claim_ctx *ctx, atomic_t *abort);
+int mmc_put_card_ctx(struct mmc_claim_ctx *ctx);
+#endif
 
 #if defined(CONFIG_MMC_FFU)
 extern int mmc_reinit_oldcard(struct mmc_host *host);

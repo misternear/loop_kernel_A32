@@ -141,6 +141,7 @@ static void mmc_bus_shutdown(struct device *dev)
 	}
 
 	/* disable rescan in shutdown sequence */
+	mmc_a32_pilot_stop_scan(host);
 	host->rescan_disable = 1;
 
 	if (dev->driver && drv->shutdown)

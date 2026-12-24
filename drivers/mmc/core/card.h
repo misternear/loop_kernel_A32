@@ -28,6 +28,18 @@
 #define MMC_STATE_CMDQ		(1<<12)         /* card is in cmd queue mode */
 #define MMC_STATE_SLEEP		(1<<21)		/*card is sleep */
 
+/* Bound once, before exposing the RO test disk; persisted for the card's
+ * lifetime (even after a failed resume). No public structure/layout change.
+ */
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+#define MMC_STATE_A32_MQ_PILOT	(1U << 23)
+#define mmc_card_a32_pilot(c)	(!!((c)->state & MMC_STATE_A32_MQ_PILOT))
+#define mmc_card_set_a32_pilot(c) ((c)->state |= MMC_STATE_A32_MQ_PILOT)
+#else
+#define mmc_card_a32_pilot(c)	false
+#define mmc_card_set_a32_pilot(c) do { } while (0)
+#endif
+
 #define mmc_card_present(c)	((c)->state & MMC_STATE_PRESENT)
 #define mmc_card_readonly(c)	((c)->state & MMC_STATE_READONLY)
 #define mmc_card_blockaddr(c)	((c)->state & MMC_STATE_BLOCKADDR)

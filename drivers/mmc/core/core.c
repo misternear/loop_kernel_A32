@@ -31,6 +31,7 @@
 #include <linux/of.h>
 #include <uapi/linux/sched/types.h>
 
+#include <linux/mmc/mtk-mq-pio.h>
 #include <linux/mmc/card.h>
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
@@ -230,9 +231,6 @@ static void mmc_discard_cmdq(struct mmc_host *host)
 
 	pr_notice("%s: CMDQ send distard (CMD48)\n", __func__);
 }
-
-static void mmc_post_req(struct mmc_host *host, struct mmc_request *mrq,
-	int err);
 
 /* add for emmc reset when error happen */
 int emmc_resetting_when_cmdq;
@@ -1427,37 +1425,6 @@ bool mmc_is_req_done(struct mmc_host *host, struct mmc_request *mrq)
 }
 EXPORT_SYMBOL(mmc_is_req_done);
 
-/**
- *	mmc_pre_req - Prepare for a new request
- *	@host: MMC host to prepare command
- *	@mrq: MMC request to prepare for
- *
- *	mmc_pre_req() is called in prior to mmc_start_req() to let
- *	host prepare for the new request. Preparation of a request may be
- *	performed while another request is running on the host.
- */
-static void mmc_pre_req(struct mmc_host *host, struct mmc_request *mrq)
-{
-	if (host->ops->pre_req)
-		host->ops->pre_req(host, mrq);
-}
-
-/**
- *	mmc_post_req - Post process a completed request
- *	@host: MMC host to post process command
- *	@mrq: MMC request to post process for
- *	@err: Error, if non zero, clean up any resources made in pre_req
- *
- *	Let the host post process a completed request. Post processing of
- *	a request may be performed while another reuqest is running.
- */
-static void mmc_post_req(struct mmc_host *host, struct mmc_request *mrq,
-			 int err)
-{
-	if (host->ops->post_req)
-		host->ops->post_req(host, mrq, err);
-}
-
 #ifdef CONFIG_MTK_EMMC_HW_CQ
 /**
  *	mmc_cmdq_discard_card_queue - discard the task[s] in the device
@@ -1913,6 +1880,44 @@ unsigned int mmc_align_data_size(struct mmc_card *card, unsigned int sz)
 }
 EXPORT_SYMBOL(mmc_align_data_size);
 
+/* One physical SD pilot. The exported mmc_host layout must stay unchanged
+ * for Samsung vendor modules. Lock order: host->lock, then owner lock.
+ * A legacy task owner is always non-NULL; a typed owner keeps claimer NULL.
+ */
+#ifdef CONFIG_MMC_MQ_CONTEXT
+static DEFINE_SPINLOCK(mmc_ctx_owner_lock);
+static struct mmc_claim_ctx *mmc_ctx_owner;
+static bool mmc_ctx_replace(struct mmc_claim_ctx *from, struct mmc_claim_ctx *to)
+{
+	bool match;
+
+	spin_lock(&mmc_ctx_owner_lock);
+	match = mmc_ctx_owner == from;
+	if (match)
+		mmc_ctx_owner = to;
+	spin_unlock(&mmc_ctx_owner_lock);
+	return match;
+}
+
+bool mmc_a32_ctx_claimed(struct mmc_card *card)
+{
+	struct mmc_host *host;
+	unsigned long flags;
+	bool owned;
+
+	if (!card || !card->host)
+		return false;
+	host = card->host;
+	spin_lock_irqsave(&host->lock, flags);
+	spin_lock(&mmc_ctx_owner_lock);
+	owned = host->claimed && !host->claimer && host->claim_cnt == 1 &&
+		mmc_ctx_owner && mmc_ctx_owner->card == card;
+	spin_unlock(&mmc_ctx_owner_lock);
+	spin_unlock_irqrestore(&host->lock, flags);
+	return owned;
+}
+#endif
+
 /**
  *	__mmc_claim_host - exclusively claim a host
  *	@host: mmc host to claim
@@ -1923,7 +1928,8 @@ EXPORT_SYMBOL(mmc_align_data_size);
  *	that non-zero value without acquiring the lock.  Returns zero
  *	with the lock held otherwise.
  */
-int __mmc_claim_host(struct mmc_host *host, atomic_t *abort)
+static int mmc_claim_host_owner(struct mmc_host *host, atomic_t *abort,
+				struct mmc_claim_ctx *ctx)
 {
 	DECLARE_WAITQUEUE(wait, current);
 	unsigned long flags;
@@ -1937,16 +1943,29 @@ int __mmc_claim_host(struct mmc_host *host, atomic_t *abort)
 	while (1) {
 		set_current_state(TASK_UNINTERRUPTIBLE);
 		stop = abort ? atomic_read(abort) : 0;
-		if (stop || !host->claimed || host->claimer == current)
+		if (stop || !host->claimed ||
+#ifdef CONFIG_MMC_MQ_CONTEXT
+		    (!ctx && host->claimer == current))
+#else
+		    host->claimer == current)
+#endif
 			break;
 		spin_unlock_irqrestore(&host->lock, flags);
 		schedule();
 		spin_lock_irqsave(&host->lock, flags);
 	}
 	set_current_state(TASK_RUNNING);
+#ifdef CONFIG_MMC_MQ_CONTEXT
+	if (!stop && ctx && !mmc_ctx_replace(NULL, ctx))
+		stop = -EBUSY;
+#endif
 	if (!stop) {
 		host->claimed = 1;
+#ifdef CONFIG_MMC_MQ_CONTEXT
+		host->claimer = ctx ? NULL : current;
+#else
 		host->claimer = current;
+#endif
 		host->claim_cnt += 1;
 		if (host->claim_cnt == 1)
 			pm = true;
@@ -1955,10 +1974,38 @@ int __mmc_claim_host(struct mmc_host *host, atomic_t *abort)
 	spin_unlock_irqrestore(&host->lock, flags);
 	remove_wait_queue(&host->wq, &wait);
 
-	if (pm)
+	if (pm) {
+#ifdef CONFIG_MMC_MQ_CONTEXT
+		int ret = pm_runtime_get_sync(mmc_dev(host));
+
+		/*
+		 * The context mutex serializes its get/put calls until
+		 * resume completes. Legacy callers keep their original
+		 * behavior. Undo a failed context resume before waking
+		 * waiters.
+		 */
+		if (ctx && ret < 0) {
+			pm_runtime_put_noidle(mmc_dev(host));
+			spin_lock_irqsave(&host->lock, flags);
+			host->claimed = 0;
+			host->claim_cnt = 0;
+			WARN_ON_ONCE(!mmc_ctx_replace(ctx, NULL));
+			host->claimer = NULL;
+			spin_unlock_irqrestore(&host->lock, flags);
+			wake_up(&host->wq);
+			return ret;
+		}
+#else
 		pm_runtime_get_sync(mmc_dev(host));
+#endif
+	}
 
 	return stop;
+}
+
+int __mmc_claim_host(struct mmc_host *host, atomic_t *abort)
+{
+	return mmc_claim_host_owner(host, abort, NULL);
 }
 EXPORT_SYMBOL(__mmc_claim_host);
 
@@ -2006,13 +2053,23 @@ EXPORT_SYMBOL(mmc_try_claim_host);
  *	Release a MMC host, allowing others to claim the host
  *	for their operations.
  */
-void mmc_release_host(struct mmc_host *host)
+static bool mmc_release_host_owner(struct mmc_host *host,
+				   struct mmc_claim_ctx *ctx)
 {
 	unsigned long flags;
 
 	WARN_ON(!host->claimed);
 
 	spin_lock_irqsave(&host->lock, flags);
+#ifdef CONFIG_MMC_MQ_CONTEXT
+	if (WARN_ON_ONCE(!host->claimed || host->claim_cnt <= 0 ||
+			 (!ctx && !host->claimer) ||
+			 (ctx && (host->claimer || host->claim_cnt != 1 ||
+				  !mmc_ctx_replace(ctx, NULL))))) {
+		spin_unlock_irqrestore(&host->lock, flags);
+		return false;
+	}
+#endif
 	if (--host->claim_cnt) {
 		/* Release for nested claim */
 		spin_unlock_irqrestore(&host->lock, flags);
@@ -2024,6 +2081,12 @@ void mmc_release_host(struct mmc_host *host)
 		pm_runtime_mark_last_busy(mmc_dev(host));
 		pm_runtime_put_autosuspend(mmc_dev(host));
 	}
+	return true;
+}
+
+void mmc_release_host(struct mmc_host *host)
+{
+	mmc_release_host_owner(host, NULL);
 }
 EXPORT_SYMBOL(mmc_release_host);
 
@@ -2044,11 +2107,81 @@ EXPORT_SYMBOL(mmc_get_card);
  */
 void mmc_put_card(struct mmc_card *card)
 {
-	mmc_release_host(card->host);
-	pm_runtime_mark_last_busy(&card->dev);
-	pm_runtime_put_autosuspend(&card->dev);
+	if (mmc_release_host_owner(card->host, NULL)) {
+		pm_runtime_mark_last_busy(&card->dev);
+		pm_runtime_put_autosuspend(&card->dev);
+	}
 }
 EXPORT_SYMBOL(mmc_put_card);
+
+#ifdef CONFIG_MMC_MQ_CONTEXT
+/*
+ * One outstanding context claim. Nested get is intentionally rejected:
+ * the block queue owns a single pin while requests are in flight.
+ * Abort uses the same wake-up convention as __mmc_claim_host().
+ */
+int mmc_get_card_ctx(struct mmc_claim_ctx *ctx, atomic_t *abort)
+{
+	struct mmc_card *card;
+	int ret;
+
+	if (!ctx || !ctx->card)
+		return -EINVAL;
+
+	card = ctx->card;
+	mutex_lock(&ctx->lock);
+	if (ctx->active) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (abort && atomic_read(abort)) {
+		ret = -EINTR;
+		goto out;
+	}
+
+	ret = pm_runtime_get_sync(&card->dev);
+	if (ret < 0) {
+		pm_runtime_put_noidle(&card->dev);
+		goto out;
+	}
+
+	ret = mmc_claim_host_owner(card->host, abort, ctx);
+	if (ret) {
+		pm_runtime_mark_last_busy(&card->dev);
+		pm_runtime_put_autosuspend(&card->dev);
+		if (ret > 0)
+			ret = -EINTR;
+		goto out;
+	}
+
+	ctx->active = true;
+out:
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mmc_get_card_ctx);
+
+int mmc_put_card_ctx(struct mmc_claim_ctx *ctx)
+{
+	struct mmc_card *card;
+	int ret = -EINVAL;
+
+	if (!ctx || !ctx->card)
+		return ret;
+
+	card = ctx->card;
+	mutex_lock(&ctx->lock);
+	if (ctx->active && mmc_release_host_owner(card->host, ctx)) {
+		ctx->active = false;
+		pm_runtime_mark_last_busy(&card->dev);
+		pm_runtime_put_autosuspend(&card->dev);
+		ret = 0;
+	}
+	mutex_unlock(&ctx->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(mmc_put_card_ctx);
+#endif
 
 /*
  * Internal function that does the actual ios call to the host driver,
@@ -4052,6 +4185,10 @@ void mmc_start_host(struct mmc_host *host)
 
 void mmc_stop_host(struct mmc_host *host)
 {
+	/* Revoke the selected pilot's prepare permission before disabling
+	 * CD IRQs or waiting for its child queue to detach.
+	 */
+	mmc_a32_pilot_stop_scan(host);
 	if (host->slot.cd_irq >= 0) {
 		if (host->slot.cd_wake_enabled)
 			disable_irq_wake(host->slot.cd_irq);
@@ -4128,6 +4265,114 @@ int mmc_power_restore_host(struct mmc_host *host)
 }
 EXPORT_SYMBOL(mmc_power_restore_host);
 
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+/* Only the successfully bound pilot slot. The PM notifier compares this
+ * pointer, never dereferences a potentially removed host->card. Unregister
+ * the association before releasing the card; host removal unregisters its
+ * notifier before mmc_stop_host(). One physical controller is eligible.
+ */
+static struct mmc_host *a32_pilot_pm_host;
+/* Compared only under the associated host lock. This flag is not an I/O
+ * admission gate: it identifies why scanning was disabled. */
+static struct mmc_host *a32_pilot_prepare_host;
+
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+/* Pointer identity only; never chase host->card before taking its claim. */
+bool mmc_a32_pilot_host_selected(struct mmc_host *host)
+{
+	return READ_ONCE(a32_pilot_pm_host) == host;
+}
+#endif
+
+/* Called with host->lock held; only the PM notifier may grant drain
+ * permission. Never reinterpret a pre-existing stop as suspend prepare. */
+static void __maybe_unused mmc_a32_pilot_prepare_sleep(struct mmc_host *host)
+{
+	if (READ_ONCE(a32_pilot_pm_host) == host && !host->rescan_disable)
+		WRITE_ONCE(a32_pilot_prepare_host, host);
+}
+
+/* For stop/shutdown, revoke PM drain permission and close admission together. */
+void mmc_a32_pilot_stop_scan(struct mmc_host *host)
+{
+	unsigned long flags;
+
+	if (READ_ONCE(a32_pilot_pm_host) != host)
+		return;
+	spin_lock_irqsave(&host->lock, flags);
+	if (READ_ONCE(a32_pilot_prepare_host) == host)
+		WRITE_ONCE(a32_pilot_prepare_host, NULL);
+	WRITE_ONCE(host->rescan_disable, 1);
+	spin_unlock_irqrestore(&host->lock, flags);
+}
+
+/* Sole caller is the read-only host backend, after the queue's second
+ * admission check, terminal arm and blk_mq_start_request (or a private
+ * one-shot test's pre/postimage reads under the same typed claim).
+ * The typed claim pins both card and parent. mmc_bus_suspend first invokes the driver's
+ * mmc_pilot_pause (quiesce and drain), then powers the card off; DPM waits
+ * for children before suspending the controller. Thus PM_PREPARE's scan
+ * gate can close without interrupting a safely accepted page of reads.
+ * Keep actual detection/removal and unknown scan-disable reasons strict.
+ * No new request, command replay, timer restart or PM ref drop here.
+ */
+bool mmc_a32_pilot_prepare_drain(struct mmc_card *card)
+{
+	struct mmc_host *host = card->host;
+	unsigned long flags;
+	bool drain;
+
+	spin_lock_irqsave(&host->lock, flags);
+	drain = READ_ONCE(a32_pilot_pm_host) == host &&
+		READ_ONCE(a32_pilot_prepare_host) == host &&
+		mmc_card_a32_pilot(card) && READ_ONCE(host->card) == card &&
+		!mmc_card_removed(card) && host->rescan_disable &&
+		!host->detect_change && !host->trigger_card_event;
+	spin_unlock_irqrestore(&host->lock, flags);
+
+	return drain && mmc_a32_ctx_claimed(card);
+}
+
+int mmc_a32_pilot_pm_bind(struct mmc_card *card)
+{
+	if (cmpxchg(&a32_pilot_pm_host, NULL, card->host))
+		return -EBUSY;
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	/* Preserve safe physical PM ownership even if unbind precedes any
+	 * PIO or runtime transition. Host callback only latches identity.
+	 */
+	msdc_mq_pio_note_selected(card->host);
+#endif
+	mmc_card_set_a32_pilot(card);
+	return 0;
+}
+
+void mmc_a32_pilot_pm_unbind(struct mmc_card *card)
+{
+	struct mmc_host *host = card->host;
+	unsigned long flags;
+
+	spin_lock_irqsave(&host->lock, flags);
+	if (READ_ONCE(a32_pilot_prepare_host) == host)
+		WRITE_ONCE(a32_pilot_prepare_host, NULL);
+	WARN_ON_ONCE(cmpxchg(&a32_pilot_pm_host, host, NULL) != host);
+	spin_unlock_irqrestore(&host->lock, flags);
+}
+
+#ifdef CONFIG_PM_SLEEP
+/* Under host->lock, publish a scan BEFORE releasing the suspend gate. */
+static bool mmc_a32_pilot_post_sleep(struct mmc_host *host)
+{
+	if (READ_ONCE(a32_pilot_pm_host) != host)
+		return false;
+	WRITE_ONCE(a32_pilot_prepare_host, NULL);
+	WRITE_ONCE(host->detect_change, 1);
+	smp_store_release(&host->rescan_disable, 0);
+	return true;
+}
+#endif
+#endif
+
 #ifdef CONFIG_PM_SLEEP
 /* Do the card removal on suspend if card is assumed removeable
  * Do that in pm notifier while userspace isn't yet frozen, so we will be able
@@ -4146,6 +4391,9 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 	case PM_SUSPEND_PREPARE:
 	case PM_RESTORE_PREPARE:
 		spin_lock_irqsave(&host->lock, flags);
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+		mmc_a32_pilot_prepare_sleep(host);
+#endif
 		host->rescan_disable = 1;
 		spin_unlock_irqrestore(&host->lock, flags);
 		cancel_delayed_work_sync(&host->detect);
@@ -4181,6 +4429,14 @@ static int mmc_pm_notify(struct notifier_block *notify_block,
 	case PM_POST_RESTORE:
 
 		spin_lock_irqsave(&host->lock, flags);
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+		if (mmc_a32_pilot_post_sleep(host)) {
+			spin_unlock_irqrestore(&host->lock, flags);
+			/* The flag is already published; do not toggle it again. */
+			mmc_schedule_delayed_work(&host->detect, 0);
+			break;
+		}
+#endif
 		host->rescan_disable = 0;
 		spin_unlock_irqrestore(&host->lock, flags);
 		_mmc_detect_change(host, 0, false);

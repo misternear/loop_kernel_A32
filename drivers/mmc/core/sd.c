@@ -1090,12 +1090,46 @@ static int mmc_sd_alive(struct mmc_host *host)
 	return mmc_send_status(host->card, NULL);
 }
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+/* The legacy host claim API discards a failed parent runtime-PM get.
+ * For the selected test host, acquire a checked parent pin before any
+ * legacy status, power or re-init operation. Selection uses only the
+ * lifetime-bound host pointer, never a lockless card dereference.
+ */
+static int mmc_sd_write_parent_get(struct mmc_host *host, bool *held)
+{
+	int ret;
+
+	*held = false;
+	if (!mmc_a32_pilot_host_selected(host))
+		return 0;
+	ret = pm_runtime_get_sync(mmc_dev(host));
+	if (ret < 0) {
+		pm_runtime_put_noidle(mmc_dev(host));
+		return ret;
+	}
+	*held = true;
+	return 0;
+}
+
+static void mmc_sd_write_parent_put(struct mmc_host *host, bool held)
+{
+	if (held) {
+		pm_runtime_mark_last_busy(mmc_dev(host));
+		pm_runtime_put_autosuspend(mmc_dev(host));
+	}
+}
+#endif
+
 /*
  * Card detection callback from host.
  */
 static void mmc_sd_detect(struct mmc_host *host)
 {
 	int err = 0;
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	bool parent_pinned;
+#endif
 #ifdef CONFIG_MMC_PARANOID_SD_INIT
 	int retries = 5;
 #endif
@@ -1105,10 +1139,25 @@ static void mmc_sd_detect(struct mmc_host *host)
 	 * just return; This is to ensure that when this call is invoked
 	 * due to pm_suspend, not to block suspend for longer duration.
 	 */
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (mmc_sd_write_parent_get(host, &parent_pinned))
+		return;
+	err = pm_runtime_get_sync(&host->card->dev);
+	if (parent_pinned && err < 0) {
+		pm_runtime_put_noidle(&host->card->dev);
+		mmc_sd_write_parent_put(host, parent_pinned);
+		return;
+	}
+	err = 0;
+#else
 	pm_runtime_get_sync(&host->card->dev);
+#endif
 	if (!mmc_try_claim_host(host, 2000)) {
 		pm_runtime_mark_last_busy(&host->card->dev);
 		pm_runtime_put_autosuspend(&host->card->dev);
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+		mmc_sd_write_parent_put(host, parent_pinned);
+#endif
 		return;
 	}
 
@@ -1143,11 +1192,21 @@ static void mmc_sd_detect(struct mmc_host *host)
 		mmc_power_off(host);
 		mmc_release_host(host);
 	}
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	mmc_sd_write_parent_put(host, parent_pinned);
+#endif
 }
 
 static int _mmc_sd_suspend(struct mmc_host *host)
 {
 	int err = 0;
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	bool parent_pinned;
+
+	err = mmc_sd_write_parent_get(host, &parent_pinned);
+	if (err)
+		return err;
+#endif
 
 	mmc_claim_host(host);
 
@@ -1166,6 +1225,9 @@ static int _mmc_sd_suspend(struct mmc_host *host)
 
 out:
 	mmc_release_host(host);
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	mmc_sd_write_parent_put(host, parent_pinned);
+#endif
 	return err;
 }
 
@@ -1189,15 +1251,32 @@ static int mmc_sd_suspend(struct mmc_host *host)
  * This function tries to determine if the same card is still present
  * and, if so, restore all state to it.
  */
-static int _mmc_sd_resume(struct mmc_host *host)
+static int _mmc_sd_resume(struct mmc_host *host, bool *strict)
 {
 	int err = 0;
 #ifdef CONFIG_MMC_PARANOID_SD_INIT
 	int retries;
 #endif
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	bool parent_pinned;
+
+	err = mmc_sd_write_parent_get(host, &parent_pinned);
+	if (err) {
+		*strict = true;
+		return err;
+	}
+#endif
 
 	mmc_claim_host(host);
 
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	if (parent_pinned && !host->card) {
+		*strict = true;
+		err = -ENOMEDIUM;
+		goto out;
+	}
+#endif
+	*strict = mmc_card_a32_pilot(host->card);
 	if (!mmc_card_suspended(host->card))
 		goto out;
 
@@ -1219,10 +1298,17 @@ static int _mmc_sd_resume(struct mmc_host *host)
 #else
 	err = mmc_sd_init_card(host, host->card->ocr, host->card);
 #endif
-	mmc_card_clr_suspended(host->card);
+	/* The selected pilot must not admit a command after failed CID/card
+	 * reinitialization. Legacy cards retain the vendor's resume policy.
+	 */
+	if (!err || !*strict)
+		mmc_card_clr_suspended(host->card);
 
 out:
 	mmc_release_host(host);
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	mmc_sd_write_parent_put(host, parent_pinned);
+#endif
 	return err;
 }
 
@@ -1258,18 +1344,24 @@ static int mmc_sd_runtime_suspend(struct mmc_host *host)
  */
 static int mmc_sd_runtime_resume(struct mmc_host *host)
 {
+	bool strict;
 	int err;
 
-	err = _mmc_sd_resume(host);
+	err = _mmc_sd_resume(host, &strict);
 	if (err && err != -ENOMEDIUM)
 		pr_err("%s: error %d doing runtime resume\n",
 			mmc_hostname(host), err);
 
-	return 0;
+	return strict ? err : 0;
 }
 
 static int mmc_sd_reset(struct mmc_host *host)
 {
+#ifdef CONFIG_MMC_A32_SD_WRITE_PILOT
+	/* No legacy reset/power cycle of the selected test medium. */
+	if (mmc_a32_pilot_host_selected(host))
+		return -EOPNOTSUPP;
+#endif
 	mmc_power_cycle(host, host->card->ocr);
 	return mmc_sd_init_card(host, host->card->ocr, host->card);
 }

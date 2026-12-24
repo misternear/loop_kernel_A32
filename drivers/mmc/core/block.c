@@ -60,6 +60,7 @@
 
 #include "mtk_mmc_block.h"
 #include "queue.h"
+#include "mq-pilot.h"
 #include "block.h"
 #include "core.h"
 #include "card.h"
@@ -1279,6 +1280,22 @@ static int mmc_blk_compat_ioctl(struct block_device *bdev, fmode_t mode,
 {
 	return mmc_blk_ioctl(bdev, mode, cmd, (unsigned long) compat_ptr(arg));
 }
+#endif
+
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+static int mmc_pilot_set_ro(struct block_device *bdev, bool ro)
+{
+	return ro ? 0 : -EROFS;
+}
+
+/* Do not expose vendor ioctls, compat, write-protection or raw CMD paths. */
+static const struct block_device_operations mmc_pilot_bdops = {
+	.open = mmc_blk_open,
+	.release = mmc_blk_release,
+	.getgeo = mmc_blk_getgeo,
+	.set_read_only = mmc_pilot_set_ro,
+	.owner = THIS_MODULE,
+};
 #endif
 
 static const struct block_device_operations mmc_bdops = {
@@ -4270,7 +4287,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 					      sector_t size,
 					      bool default_ro,
 					      const char *subname,
-					      int area_type)
+					      int area_type, bool pilot)
 {
 	struct mmc_blk_data *md;
 	int devidx, ret;
@@ -4326,7 +4343,13 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	}
 #endif
 
-	ret = mmc_init_queue(&md->queue, card, &md->lock, subname, area_type);
+	if (pilot) {
+		md->queue.card = card;
+		md->read_only = true;
+		ret = mmc_pilot_init(&md->queue);
+	} else {
+		ret = mmc_init_queue(&md->queue, card, &md->lock, subname, area_type);
+	}
 	if (ret)
 		goto err_putdisk;
 
@@ -4335,12 +4358,16 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	md->disk->major	= MMC_BLOCK_MAJOR;
 	md->disk->first_minor = devidx * perdev_minors;
 	md->disk->fops = &mmc_bdops;
+#ifdef CONFIG_MMC_A32_MQ_PILOT
+	if (pilot)
+		md->disk->fops = &mmc_pilot_bdops;
+#endif
 	md->disk->private_data = md;
 	md->disk->queue = md->queue.queue;
 	md->parent = parent;
 	set_disk_ro(md->disk, md->read_only || default_ro);
 	md->disk->flags = GENHD_FL_EXT_DEVT;
-	if (area_type & (MMC_BLK_DATA_AREA_RPMB | MMC_BLK_DATA_AREA_BOOT))
+	if (pilot || (area_type & (MMC_BLK_DATA_AREA_RPMB | MMC_BLK_DATA_AREA_BOOT)))
 		md->disk->flags |= GENHD_FL_NO_PART_SCAN;
 
 	/*
@@ -4356,7 +4383,8 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 	 */
 
 	snprintf(md->disk->disk_name, sizeof(md->disk->disk_name),
-		 "mmcblk%u%s", card->host->index, subname ? subname : "");
+		 pilot ? "mmcmqro%u%s" : "mmcblk%u%s", card->host->index,
+		 subname ? subname : "");
 
 	if (mmc_card_mmc(card))
 		blk_queue_logical_block_size(md->queue.queue,
@@ -4408,6 +4436,11 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
 static struct mmc_blk_data *mmc_blk_alloc(struct mmc_card *card)
 {
 	sector_t size;
+	int pilot = mmc_pilot_select(card);
+
+	/* Selected SDSC geometry must be validated before the CSD shift. */
+	if (pilot < 0)
+		return ERR_PTR(pilot);
 
 	if (!mmc_card_sd(card) && mmc_card_blockaddr(card)) {
 		/*
@@ -4425,7 +4458,7 @@ static struct mmc_blk_data *mmc_blk_alloc(struct mmc_card *card)
 	}
 
 	return mmc_blk_alloc_req(card, &card->dev, size, false, NULL,
-					MMC_BLK_DATA_AREA_MAIN);
+					MMC_BLK_DATA_AREA_MAIN, pilot);
 }
 
 static int mmc_blk_alloc_part(struct mmc_card *card,
@@ -4439,7 +4472,7 @@ static int mmc_blk_alloc_part(struct mmc_card *card,
 	char cap_str[10];
 	struct mmc_blk_data *part_md;
 	part_md = mmc_blk_alloc_req(card, disk_to_dev(md->disk), size, default_ro,
-				    subname, area_type);
+				    subname, area_type, false);
 	if (IS_ERR(part_md))
 		return PTR_ERR(part_md);
 	part_md->part_type = part_type;
@@ -4934,6 +4967,29 @@ static int mmc_blk_probe(struct mmc_card *card)
 			md->disk->disk_name, mmc_card_id(card), mmc_card_name(card),
 			cap_str, md->read_only ? "(ro)" : "");
 
+	if (mmc_pilot_disk(&md->queue)) {
+		int ret;
+
+		/* No legacy attributes, partition scan or raw-command debugfs.
+		 * Make card PM usable before exposing even the first read. */
+		pm_runtime_set_autosuspend_delay(&card->dev, 3000);
+		pm_runtime_use_autosuspend(&card->dev);
+		ret = pm_runtime_set_active(&card->dev);
+		if (!ret)
+			ret = mmc_a32_pilot_pm_bind(card);
+		if (ret) {
+			/* device_add_disk has not taken its extra queue reference. */
+			md->disk->queue = NULL;
+			mmc_pilot_remove(&md->queue, md->disk);
+			mmc_blk_put(md);
+			return ret;
+		}
+		dev_set_drvdata(&card->dev, md);
+		pm_runtime_enable(&card->dev);
+		device_add_disk(md->parent, md->disk);
+		mmc_pilot_write_register(&md->queue, md->disk);
+		return 0;
+	}
 	if (mmc_blk_alloc_parts(card, md))
 		goto out;
 
@@ -4974,6 +5030,14 @@ static void mmc_blk_remove(struct mmc_card *card)
 {
 	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
 
+	if (md && mmc_pilot_disk(&md->queue)) {
+		mmc_pilot_remove(&md->queue, md->disk);
+		pm_runtime_disable(&card->dev);
+		mmc_a32_pilot_pm_unbind(card);
+		dev_set_drvdata(&card->dev, NULL);
+		mmc_blk_put(md);
+		return;
+	}
 	mmc_blk_remove_debugfs(card, md);
 	mmc_blk_remove_parts(card, md);
 	pm_runtime_get_sync(&card->dev);
@@ -5032,6 +5096,12 @@ static int _mmc_blk_suspend(struct mmc_card *card)
 
 static void mmc_blk_shutdown(struct mmc_card *card)
 {
+	struct mmc_blk_data *md = dev_get_drvdata(&card->dev);
+
+	if (md && mmc_pilot_disk(&md->queue)) {
+		mmc_pilot_pause(&md->queue);
+		return;
+	}
 #ifdef CONFIG_MTK_EMMC_HW_CQ
 	_mmc_blk_suspend(card, 1);
 #else
@@ -5046,6 +5116,8 @@ static int mmc_blk_suspend(struct device *dev)
 	struct mmc_blk_data *md = dev_get_drvdata(dev);
 	int ret;
 
+	if (md && mmc_pilot_disk(&md->queue))
+		return mmc_pilot_pause(&md->queue);
 #ifdef CONFIG_MTK_EMMC_HW_CQ
 	ret = _mmc_blk_suspend(card, 0);
 #else
@@ -5075,6 +5147,10 @@ static int mmc_blk_resume(struct device *dev)
 	struct mmc_blk_data *part_md;
 	struct mmc_blk_data *md = dev_get_drvdata(dev);
 
+	if (md && mmc_pilot_disk(&md->queue)) {
+		mmc_pilot_resume(&md->queue);
+		return 0;
+	}
 	if (md) {
 		/*
 		 * Resume involves the card going into idle state,
