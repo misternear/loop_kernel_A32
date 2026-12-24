@@ -1,0 +1,232 @@
+A32 MMC blk-mq: external SD read-only pilot
+=========================================
+
+Status: isolated test branch, not a daily storage stack. This is a real
+block request path, not a scheduler toggle: one blocking blk-mq hardware
+queue, 16 software tags, one in-flight hardware request. Verified donor
+reference: Samsung SM-A145R (MT6768/MT6769V, 4.19.191). A32 still uses
+its own ComboA physical controller and regulator/clock/PM paths. This
+does NOT backport the donor CQE engine, enable concurrent card commands,
+change internal eMMC, or promise a performance improvement. In particular,
+PIO serial reads are not a meaningful eMMC throughput benchmark.
+
+Activation
+----------
+MMC_A32_MQ_PILOT defaults off. If compiled in, no media is selected unless
+its full 32-hex CID matches the test-only MMC_A32_MQ_PILOT_CID build
+setting or mmcblk.sd_pilot_cid boot parameter. A matching but unsupported
+SD fails closed rather than silently exposing a writable legacy disk.
+Physical host checks are separate from the CID: MT6768 ComboA, removable
+SD msdc1 at 0x11240000, no MMC/SDIO/CQE/crypto, valid CSD and card present.
+No internal MMC, boot area, RPMB or encrypted bio is eligible. An
+unmatched removable card keeps its normal legacy driver; this is not a
+global SD write protector. The new gendisk is mmcmqro<host-index>, forced
+read-only, with no partition scan, legacy raw command/debugfs, discard,
+flush, or vendor write-protect controls. This does not sandbox privileged
+out-of-band board debug interfaces.
+
+I/O and failures
+----------------
+Only ordinary, unencrypted reads (512 bytes up to 4 KiB) are accepted.
+The complete bio/LBA range is checked before the first hardware request.
+Under one typed card/host PM claim, each sector is staged independently
+in a private 4 KiB page using bounded CMD17 PIO, no host DMA or SG.
+A byte-addressed SDSC card first receives CMD16(512), a protocol setting,
+not a sector write. The address is the byte offset; SDHC/SDXC keep their
+normal sector addresses with no CMD16. See SD Physical Layer Simplified
+Specification 7.10, sections 4.3.3, 4.3.14 and Table 4-24. A32 CSD-v1
+capacity is measured in native blocks, not necessarily 512-byte sectors:
+3,771 C_SIZE, multiplier 7, READ_BL_LEN 10 means 3,862,528 x 512 bytes;
+the final CMD17 byte address is 0x75dffe00. No end-LBA can wrap.
+
+Complete data is copied from staging into the request only after both
+controller retirement and a successful single terminal decision, before
+the tag/claim is released. Unplug/CRC/timeout with certified retirement
+fails the request and rejects further I/O for this card instance; no
+partial request data is returned. If actual hardware retirement cannot
+be established, no tag, DMA/PM/lifetime reference, or staging buffer
+is recycled. The slot may then stop responding and normal suspend,
+remove, or shutdown may hang. Be prepared for a physical cold restart.
+Do not deliberately induce such faults on the user's daily device.
+Physical removal of the SD card is distinct from manually unbinding the
+platform MSDC controller: forced platform unbind is unsupported, including
+board PMIC/debug dependencies. A failed parent runtime resume deliberately
+parks forced unbind rather than touching registers without a clock.
+The private typed owner and tagset driver_data avoid changing vendor
+mmc_host/mmc_queue layouts; QoS/elevator observations are not a proof
+of concurrency or of runtime stability.
+
+On-device validation (requires separate explicit approval)
+----------------------------------------------------------
+1. Retain a byte-verified, independently accessible last known-good A32
+   boot image and recovery access. Do not change recovery, vendor or
+   any media partition. Use the dedicated disposable card only.
+2. On known-good Android, verify the external slot's host and CID, save
+   exact sector count and SHA-256 of multiple raw byte/sector ranges.
+   Include nonzero data, odd-LBA reads, first and final sectors and reads
+   spanning one 4 KiB request. An all-zero range alone proves little.
+   Leave the card unmounted; baseline data/formatting must not be changed
+   between readings.
+3. After any separately approved test boot, verify kernel identity and
+   card/CSD, then identify the new disk through sysfs, not by a guessed
+   mmcblk number. Confirm the removable disk reports ro=1, its size
+   agrees with the reference, and its mq tree is present. Internal eMMC
+   must retain its normal disk name/driver and boot Android normally.
+4. Read the same external byte ranges without a write. Verify exact
+   length AND each saved SHA-256, repeating after idle. No mounted FS,
+   fsck -y, formatting, performance write benchmark, raw ioctls, or
+   tests against eMMC. A single read/boot success is not a suspend,
+   hot-unplug, writable, or CQE qualification. Verify actual scheduler
+   availability through the external disk's queue/scheduler attribute.
+5. A wrong CID, no pilot disk, repeated EIO, timeout, mismatch, or any
+   unexpected internal-disk output is a stop, not permission to try a
+   different /dev/block node or override the safety gate. Roll back to
+   the preserved boot before further experimentation.
+
+Offline verification
+--------------------
+tools/testing/selftests/mmc contains extracted-source helpers for claims,
+PM-failure unwind, concurrent/timeout completion arbitration, byte/range
+and scatter validation, read-only command simulation, and rollback after
+failed disk registration. These execute on the build host without access
+to any phone or card; target object or Image links do not constitute
+real IRQ/PM/hardware timing tests. Use the latest build/verification
+manifest for exact hashes and generated artifacts.
+
+RO post-suspend deferral (isolated follow-on to #14)
+----------------------------------------------------
+The system PM notifier requests a rescan after each wake. A healthy
+inserted card may have detect_change set while that worker waits for
+the host. The pilot waits before starting I/O, without retaining the host
+against that worker. A 3 s unresolved pre-command rescan/PM wait fails the
+request, not the medium. After acquiring the PM/host claim it revalidates
+the gate, including card identity, readiness, and real card events. A
+pending rescan is published before the previously bound slot leaves the
+system suspend gate. A rescan may nevertheless race a command. If it is
+caught before issue, or if the command itself succeeded with positively
+verified retirement, unchanged physical presence and no controller faults,
+that one request may return EAGAIN without partial copy, replay or media
+poison. This includes suspend preparation between sectors of a started
+multi-sector read. Issued command errors, uncertain retirement and failed
+register restoration never use these transient statuses.
+
+Failure to reinitialize the same CID after power-up keeps this selected
+card suspended and makes its runtime PM acquisition fail. Ordinary SD and
+internal eMMC retain their original policy. The first host failure records
+stage, errno, sector and flags before a reset can destroy the evidence.
+No write command, filesystem mount, broad writable disk, or internal eMMC
+test belongs in this change. Qualify each scheduler with matched original
+hashes, screen-on, screen-off and actual deep-resume cases before considering
+any write experiment. Record input bytes and errors as well as successes.
+
+RO bounded active-request drain (#16)
+------------------------------------
+The #15 hardware read matrix passed all three schedulers. One request
+failed during system sleep entry, before the next sector of its accepted
+page. The PM notifier's rescan_disable flag can close while the already
+accepted request remains fully pinned. For this one case, a private marker
+records genuine PM_PREPARE on the already bound host. The PIO backend
+permits only that existing owner to drain the page under its original
+claim and original request timeout. The marker cannot open admission,
+and does not survive stop/shutdown, unbind or PM_POST. A scan already
+blocked for an unknown reason cannot be turned into drain permission.
+The host continues to check physical presence, selected card, retune
+state, pending genuine detection, and hardware retirement on each
+sector. Any unsupported transient fails exactly one request with no
+partial publication. No command replay, timer reset or new admission
+is introduced. Child mmc_bus_suspend calls mmc_pilot_pause (stop, quiesce,
+claim and terminal drain) before SD power-off; DPM waits for this
+child before powering off the parent controller. Existing accepted work
+has card and parent runtime PM references. This is not permission for
+an SD write; validate repeated sleep transitions on external read-only
+storage independently.
+
+Private single-sector write-programming probe (separate #17 candidate)
+-------------------------------------------------------------------
+This remains a READ-ONLY blk-mq block device. Normal REQ_OP_WRITE,
+discard, flush, FUA, encrypted and raw ioctl paths stay rejected.
+The private test checks exactly one CMD24 transaction and programming
+retirement through the existing typed card/host claim. It does not test
+ordinary block-MQ writes, elevator write handling or eMMC.
+
+CONFIG_MMC_A32_SD_WRITE_PILOT defaults n. Even when compiled, empty
+immutable hashes/pattern or default LBA -1 leave no write endpoint.
+A real enabled configuration requires the boot-time exact selected CID,
+the previously qualified SDSC CSD/SCR, capacity 3,862,528 sectors, and
+a separately approved, independently backed-up, page-aligned sector
+well inside the media (never infer safety from zero data). With valid
+config, the selected still-read-only pilot disk has a root-only one-shot
+mq_write_once attribute. The exact authorization text includes the
+compiled CID, LBA, original sector SHA256, original 12KiB guard SHA256,
+and fixed 32-byte pattern (repeated 16 times). No runtime LBA or payload
+parameter, prefix or trailing data is accepted. One valid invocation
+consumes a boot-global arm, even on pre-issue failure. The host also
+latches the first CMD24 issue. No replay or automatic restoration.
+
+Before touching the test sector, independently confirm the same exact
+card, both FAT mirrors/free-cluster evidence and off-device original
+sector+12KiB guard backup immediately before authorization. Keep the
+disposable card unmounted. Existing block opens, mounts, partitions,
+holders and dirty/pinned cache reject the runtime arm; a whole-bdev
+mutex excludes new opens while the private action owns the existing
+typed PM/host claim. It checks the target SHA256 and full 24-sector
+guard SHA256 directly (no cache), then issues exactly one configured
+512-byte sector only if all prechecks passed. After clean programming
+retirement, read the target and all 23 neighbors in the backed-up
+guard again; compare the target to the fixed pattern and substitute its
+saved original when hashing the whole guard, so every other sector
+must match the independently saved guard. No block request tag is used.
+Card/host PM pins and staging stay owned until retirement is proven.
+
+Normal PM preparation closes NEW write admission. Once CMD24 has
+been committed, retain the exact active owner and drain programming
+under the same claim; actual removal/detect, protocol/CRC or hardware
+ownership failure remains fail-closed. Unknown programming retirement
+quarantines rather than replaying, resetting or power-cycling; do not
+force a shutdown while programming may continue. Suspending/removing
+the card waits for the private active claim. A readback failure after
+the write is not permission to write again or restore automatically.
+This checks programming and readback, not power-cut atomicity or
+unrestricted filesystem durability. Internal eMMC and unrelated controllers retain legacy paths. The checked
+parent/host PM path is write-feature and selected physical external host
+only, beginning with the lifetime-bound pilot registration and retaining
+sticky ownership for safe clock/IRQ balancing through unbind. Don't swap
+cards or force platform unbind during this experiment. No live write without separate explicit approval.
+
+Stage #18: private removable-SD request through the real block MQ path
+---------------------------------------------------------------------
+CONFIG_MMC_A32_SD_MQ_WRITE_PILOT is separately default-off and replaces
+the #17 direct arm. The ordinary selected SD gendisk remains read-only.
+One private one-sector gendisk is never registered or assigned a dev_t.
+Its kernel-created WRITE bio uses logical sector zero; no user device
+node or partition can address it. Only the exact private page, byte
+pattern, sole original bio, fixed physical destination and caller's
+one-shot authorization are eligible. Parent block opens/mounts/cache
+must be clear throughout; no ordinary write, discard, flush, DMA,
+inline-encrypted bio, internal eMMC, boot or RPMB is accepted.
+
+The write uses the real block layer, its scheduler/driver tags, and the
+original queue_rq timer. It cannot restart the timer or retry an uncertain
+command. Under host -> scratch -> terminal locks, the last check verifies
+the active typed owner, same request/token, private one-shot, original
+STARTED set, COMPLETE absent and deadline still in the future. The host
+then consumes its boot latch and writes ARG/CMD before dropping the
+locks. If this final gate rejects, there is no CMD24 or data write.
+
+Suspend preparation closes this gate before freezer entry. An arm that
+has not committed is permanently stale after the close, even if its bio
+is queued before the close and dispatched after resume. A committed arm
+drains without depending on a waiting userspace task: the original bio
+and request retire, the terminal releases its exact claim, and the
+card and parent PM references are actually put before the receipt is
+published. Unexpected POST without our PREPARE closes and waits before
+scheduling a synthetic card detect. A quarantine vetoes suspend and
+does not schedule a scan; a void shutdown path cannot ignore a failed
+drain and deliberately parks. Physical removal or a power cut is not a
+supported test. A normal shutdown gate cannot protect against power loss.
+
+The root-only status distinguishes dispatch, started, committed and
+bio_done. A successful private readback and unchanged adjacent sectors
+are necessary but do not validate ordinary SD filesystem writes or
+internal eMMC. Offline C models and a synthetic ARM64 build are not
+on-device testing. No automatic restoration or unapproved live arm.
