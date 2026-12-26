@@ -14,4 +14,5 @@
 #define __MT_EEM_API_H__
 /* DRCC */
 extern void drcc_fail_composite(void);
+void eem_cache_parity_backoff(unsigned int target_cpu);
 #endif

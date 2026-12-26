@@ -34,6 +34,7 @@ struct parity_record_t {
 
 struct parity_irq_record_t {
 	int irq;
+	unsigned int target_cpu;
 	struct parity_record_t parity_record;
 };
 

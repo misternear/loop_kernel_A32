@@ -564,6 +564,10 @@ bool ged_dvfs_cal_gpu_utilization(unsigned int *pui32Loading,
 				5566, 0, 0);
 			gpu_av_loading = *pui32Loading;
 			gpu_sub_loading = *pui32Loading;
+#ifdef CONFIG_MACH_MT6768
+			/* Feed actual samples even when GED_SSPM is disabled. */
+			mt_gpufreq_set_loading(*pui32Loading);
+#endif
 			oppLoading = *pui32Loading;
 			TS_us = ged_get_time();
 			/* to approximate us*/
@@ -1062,7 +1066,7 @@ GED_ERROR ged_dvfs_um_commit(unsigned long gpu_tar_freq, bool bFallback)
 	g_loading2_count += 1;
 	spin_unlock_irqrestore(&load_info_lock, ui32IRQFlags);
 
-#ifdef GED_SSPM
+#if defined(GED_SSPM) && !defined(CONFIG_MACH_MT6768)
 	mt_gpufreq_set_loading(gpu_av_loading);
 #endif
 
@@ -1516,7 +1520,7 @@ static bool ged_dvfs_policy(
 		g_loading2_count += 1;
 		spin_unlock_irqrestore(&load_info_lock, ui32IRQFlags);
 
-#ifdef GED_SSPM
+#if defined(GED_SSPM) && !defined(CONFIG_MACH_MT6768)
 		mt_gpufreq_set_loading(gpu_av_loading);
 #endif
 	}
