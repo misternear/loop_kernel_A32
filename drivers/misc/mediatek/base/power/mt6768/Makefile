@@ -38,6 +38,7 @@ ccflags-$(CONFIG_MTK_FREQ_HOPPING) += -DFHCTL_READY
 #$(info *CONFIG_MTK_FREQ_HOPPING enable = $(CONFIG_MTK_FREQ_HOPPING))
 
 obj-$(CONFIG_MACH_MT6768) += mtk_picachu.o
+obj-$(CONFIG_MACH_MT6768) += loop_cmdline_offset.o
 
 ifneq ($(CONFIG_FPGA_EARLY_PORTING), y)
 obj-$(CONFIG_MACH_MT6768) += mtk_gpufreq_core.o
