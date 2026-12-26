@@ -23,6 +23,8 @@
  */
 
 #include <linux/clk.h>
+#include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
 #include <linux/proc_fs.h>
@@ -88,8 +90,12 @@ static void __mt_gpufreq_clock_switch(unsigned int freq_new);
 static void __mt_gpufreq_volt_switch(unsigned int volt_old, unsigned int volt_new,
 									 unsigned int vsram_volt_old, unsigned int vsram_volt_new);
 static void __mt_gpufreq_volt_switch_without_vsram_volt(unsigned int volt_old, unsigned int volt_new);
-static void __mt_gpufreq_update_aging(bool apply_aging_setting);
-static void __mt_gpufreq_apply_volt_offset(int offset_mv);
+static void __mt_gpufreq_volt_step(unsigned int volt_old, unsigned int volt_new,
+				   unsigned int vsram_volt_old, unsigned int vsram_volt_new);
+static unsigned int gpufreq_offset_voltage(unsigned int i, unsigned int first);
+static void __mt_gpufreq_apply_volt_offset(unsigned int start, unsigned int end,
+					   unsigned int first);
+static void __mt_gpufreq_sync_current(void);
 
 int gpufreq_set_volt_offset(int mv);
 int gpufreq_set_freq_offset(int mhz);
@@ -144,7 +150,7 @@ static unsigned int g_ptpod_opp_idx_table_segment[] = {
 };
 
 static struct g_opp_table_info g_opp_table_segment[] = {
-	GPUOP(SEG_GPU_DVFS_FREQ0,  SEG_GPU_DVFS_VOLT0,  SEG_GPU_DVFS_VSRAM0),
+	[GPU_OC_OPPS] = GPUOP(SEG_GPU_DVFS_FREQ0,  SEG_GPU_DVFS_VOLT0,  SEG_GPU_DVFS_VSRAM0),
 	GPUOP(SEG_GPU_DVFS_FREQ1,  SEG_GPU_DVFS_VOLT1,  SEG_GPU_DVFS_VSRAM1),
 	GPUOP(SEG_GPU_DVFS_FREQ2,  SEG_GPU_DVFS_VOLT2,  SEG_GPU_DVFS_VSRAM2),
 	GPUOP(SEG_GPU_DVFS_FREQ3,  SEG_GPU_DVFS_VOLT3,  SEG_GPU_DVFS_VSRAM3),
@@ -205,6 +211,8 @@ static unsigned int g_efuse_id;
 static unsigned int g_ptpod_ver;
 static unsigned int g_segment_id;
 static unsigned int g_max_opp_idx_num;
+/* Fixed stock boundary and mutable first visible OPP, respectively. */
+static unsigned int g_stock_max_opp_idx;
 static unsigned int g_segment_max_opp_idx;
 static unsigned int g_segment_min_opp_idx;
 static unsigned int g_enable_aging_test;
@@ -213,8 +221,6 @@ static unsigned int g_cur_opp_volt;
 static unsigned int g_cur_opp_vsram_volt;
 static unsigned int g_cur_opp_idx;
 static unsigned int g_keep_opp_freq_idx;
-static unsigned int g_fixed_vsram_volt;
-static unsigned int g_fixed_vsram_volt_threshold;
 /* VSRAM = VGPU + VSRAM_VGPU_DIFF_BASE + this, in mV */
 static int g_vsram_offset_mv;
 static unsigned int g_fixed_freq;
@@ -268,7 +274,12 @@ extern GED_LOG_BUF_HANDLE gpufreq_ged_log;
 
 static int g_clock_on;
 static int g_freq_offset_mhz = 0;
-static int g_volt_offset_mv = 0;
+static int g_volt_offset_mv;
+static int g_overvolt_offset_mv;
+
+/* Boot parameters and procfs share these exponents in tenths. */
+int gpufreq_undervolt_taper = 16;
+int gpufreq_overvolt_taper = 20;
 
 /**
  * ===============================================
@@ -385,7 +396,8 @@ unsigned int mt_gpufreq_target(unsigned int request_idx, bool is_real_idx)
 	target_vsram = g_opp_table[target_idx].gpufreq_vsram;
 
 	/* target freq == current freq && target volt == current volt, skip it */
-	if (g_cur_opp_freq == target_freq && g_cur_opp_volt == target_volt) {
+	if (g_cur_opp_freq == target_freq && g_cur_opp_volt == target_volt &&
+	    g_cur_opp_vsram_volt == target_vsram) {
 		gpufreq_pr_debug("@%s: Freq: %d ---> %d / volt: %d ---> %d(skipped)\n",
 						 __func__, g_cur_opp_freq, target_freq,
 				   g_cur_opp_volt, target_volt);
@@ -533,6 +545,7 @@ unsigned int mt_gpufreq_voltage_enable_set(unsigned int enable)
 		/* Turn on GPU Bucks */
 		__mt_gpufreq_bucks_enable();
 		g_volt_enable_state = true;
+		__mt_gpufreq_sync_current();
 		__mt_gpufreq_kick_pbm(1);
 		gpufreq_pr_debug("@%s: VGPU/VSRAM_GPU is on\n", __func__);
 	} else if (enable == 0)  {
@@ -645,8 +658,10 @@ void mt_gpufreq_restore_default_volt(void)
 	}
 
 	/* re-apply persistent voltage offset so EEM suspend never wipes it */
-	if (g_volt_offset_mv != 0)
-		__mt_gpufreq_apply_volt_offset(g_volt_offset_mv);
+	if (g_enable_aging_test || g_volt_offset_mv || g_overvolt_offset_mv ||
+	    g_segment_max_opp_idx < g_stock_max_opp_idx)
+		__mt_gpufreq_apply_volt_offset(0, g_max_opp_idx_num,
+					       g_segment_max_opp_idx);
 
 	__mt_gpufreq_cal_sb_opp_index();
 	__mt_gpufreq_resync_power_table();
@@ -683,7 +698,7 @@ unsigned int mt_gpufreq_update_volt(unsigned int pmic_volt[], unsigned int array
 			int smaller = pmic_volt[i + 1];
 			int interpolation;
 
-			if (target_idx == 20) {
+			if (target_idx == GPU_OC_OPPS + 20) {
 				/* After opp 20, 2 opps need intepolation */
 				interpolation =	((larger << 1) + smaller) / 3;
 				g_opp_table[target_idx + 1].gpufreq_volt
@@ -709,12 +724,11 @@ unsigned int mt_gpufreq_update_volt(unsigned int pmic_volt[], unsigned int array
 		}
 	}
 
-	if (g_enable_aging_test)
-		__mt_gpufreq_update_aging(true);
-
 	/* re-apply persistent voltage offset after EEM/PTPOD updates the table */
-	if (g_volt_offset_mv != 0)
-		__mt_gpufreq_apply_volt_offset(g_volt_offset_mv);
+	if (g_enable_aging_test || g_volt_offset_mv || g_overvolt_offset_mv ||
+	    g_segment_max_opp_idx < g_stock_max_opp_idx)
+		__mt_gpufreq_apply_volt_offset(0, g_max_opp_idx_num,
+					       g_segment_max_opp_idx);
 
 	__mt_gpufreq_cal_sb_opp_index();
 	__mt_gpufreq_resync_power_table();
@@ -738,7 +752,9 @@ unsigned int mt_gpufreq_update_volt(unsigned int pmic_volt[], unsigned int array
 /* need to sub g_segment_max_opp_idx to map to real idx */
 unsigned int mt_gpufreq_get_dvfs_table_num(void)
 {
-	return g_segment_min_opp_idx - g_segment_max_opp_idx + 1;
+	unsigned int first = READ_ONCE(g_segment_max_opp_idx);
+
+	return g_max_opp_idx_num > first ? g_max_opp_idx_num - first : 0;
 }
 
 /* API : get real OPP table index number */
@@ -747,11 +763,21 @@ unsigned int mt_gpufreq_get_real_dvfs_table_num(void)
 	return g_max_opp_idx_num;
 }
 
-/* API : get frequency via OPP table index */
-/* need to add g_segment_max_opp_idx to map to real idx */
+/* Snapshot the ceiling once and reject out-of-range relative indices
+ * before addition, so wrapping cannot expose a hidden OPP.
+ */
+static unsigned int gpufreq_real_idx(unsigned int idx)
+{
+	unsigned int first = READ_ONCE(g_segment_max_opp_idx);
+
+	if (first >= g_max_opp_idx_num || idx >= g_max_opp_idx_num - first)
+		return g_max_opp_idx_num;
+	return first + idx;
+}
+
 unsigned int mt_gpufreq_get_freq_by_idx(unsigned int idx)
 {
-	idx += g_segment_max_opp_idx;
+	idx = gpufreq_real_idx(idx);
 	if (idx >= g_max_opp_idx_num)
 		return 0;
 
@@ -761,7 +787,7 @@ EXPORT_SYMBOL(mt_gpufreq_get_freq_by_idx);
 
 unsigned int mt_gpufreq_get_default_freq_by_idx(unsigned int idx)
 {
-	idx += g_segment_max_opp_idx;
+	idx = gpufreq_real_idx(idx);
 	if (!g_opp_table_default || idx >= g_max_opp_idx_num)
 		return 0;
 
@@ -781,7 +807,7 @@ unsigned int mt_gpufreq_get_freq_by_real_idx(unsigned int idx)
 /* API : get voltage via OPP table index */
 unsigned int mt_gpufreq_get_volt_by_idx(unsigned int idx)
 {
-	idx += g_segment_max_opp_idx;
+	idx = gpufreq_real_idx(idx);
 	if (idx < g_max_opp_idx_num)
 		return g_opp_table[idx].gpufreq_volt;
 	else
@@ -802,7 +828,7 @@ unsigned int mt_gpufreq_get_volt_by_real_idx(unsigned int idx)
 unsigned int mt_gpufreq_get_ori_opp_idx(unsigned int idx)
 {
 	if (idx < g_ptpod_opp_idx_num && idx >= 0)
-		return g_ptpod_opp_idx_table[idx];
+		return GPU_OC_OPPS + g_ptpod_opp_idx_table[idx];
 	else
 		return idx;
 
@@ -867,7 +893,9 @@ unsigned int mt_gpufreq_get_seg_max_opp_index(void)
  */
 unsigned int mt_gpufreq_get_thermal_limit_index(void)
 {
-	return g_max_limited_idx - g_segment_max_opp_idx;
+	unsigned int first = READ_ONCE(g_segment_max_opp_idx);
+
+	return max(READ_ONCE(g_max_limited_idx), first) - first;
 }
 
 /*
@@ -879,17 +907,21 @@ unsigned int mt_gpufreq_get_thermal_limit_freq(void)
 }
 EXPORT_SYMBOL(mt_gpufreq_get_thermal_limit_freq);
 
+/* This index stays attached to the same frequency across ceiling changes. */
+unsigned int mt_gpufreq_get_cur_real_opp_index(void)
+{
+	return READ_ONCE(g_cur_opp_idx);
+}
+
 /*
  * API : get current OPP table conditional index
  */
 unsigned int mt_gpufreq_get_cur_freq_index(void)
 {
-	if (g_cur_opp_idx < g_segment_max_opp_idx)
-		return 0;
-	else if (g_cur_opp_idx > g_segment_min_opp_idx)
-		return g_segment_min_opp_idx - g_segment_max_opp_idx;
-	else
-		return g_cur_opp_idx - g_segment_max_opp_idx;
+	unsigned int first = READ_ONCE(g_segment_max_opp_idx);
+	unsigned int idx = READ_ONCE(g_cur_opp_idx);
+
+	return clamp(idx, first, g_segment_min_opp_idx) - first;
 }
 
 /*
@@ -1125,7 +1157,54 @@ void mt_gpufreq_power_limit_notify_registerCB(gpufreq_power_limit_notify pCB)
  * ===============================================
  */
 
+/* Accept a single digit with an optional tenths digit, e.g. 2 or 1.6. */
+static int gpufreq_parse_taper(const char *s)
+{
+	int value;
+
+	if (!s || *s < '1' || *s > '3')
+		return -EINVAL;
+	value = (*s++ - '0') * 10;
+	if (*s == '.') {
+		s++;
+		if (*s < '0' || *s > '9')
+			return -EINVAL;
+		value += *s++ - '0';
+	}
+	if (*s == '\n')
+		s++;
+	return *s || value > 30 ? -EINVAL : value;
+}
+
+/* Parsed before probe. Only seed the exponent here, without touching
+ * regulators or OPP tables. Runtime writes use the locked path below.
+ */
+static int gpufreq_taper_param_set(const char *s, const struct kernel_param *kp)
+{
+	int value = gpufreq_parse_taper(s);
+
+	if (value < 0)
+		return value;
+	*(int *)kp->arg = value;
+	return 0;
+}
+
+static int gpufreq_taper_param_get(char *buf, const struct kernel_param *kp)
+{
+	int taper = READ_ONCE(*(int *)kp->arg);
+
+	return scnprintf(buf, PAGE_SIZE, "%d.%d\n", taper / 10, taper % 10);
+}
+
+const struct kernel_param_ops gpufreq_taper_ops = {
+	.set = gpufreq_taper_param_set,
+	.get = gpufreq_taper_param_get,
+};
+
 #ifdef CONFIG_PROC_FS
+static bool gpufreq_valid_boundary(unsigned int first);
+static void gpufreq_refresh_limits(void);
+
 /*
  * PROCFS : show OPP table
  */
@@ -1195,7 +1274,7 @@ static int mt_gpufreq_var_dump_proc_show(struct seq_file *m, void *v)
 	mtk_get_gpu_loading(&gpu_loading);
 
 	seq_printf(m, "g_cur_opp_idx = %d, g_cur_opp_freq = %d, g_cur_opp_volt = %d, g_cur_opp_vsram_volt = %d\n",
-			   g_cur_opp_idx - g_segment_max_opp_idx,
+			   mt_gpufreq_get_cur_freq_index(),
 			g_cur_opp_freq,
 			g_cur_opp_volt,
 			g_cur_opp_vsram_volt);
@@ -1221,9 +1300,10 @@ static int mt_gpufreq_var_dump_proc_show(struct seq_file *m, void *v)
 
 	for (i = 0; i < NUMBER_OF_LIMITED_IDX; i++)
 		seq_printf(m, "g_limited_idx_array[%d] = %d\n",
-				   i, g_limited_idx_array[i] - g_segment_max_opp_idx);
+				   i, max(g_limited_idx_array[i],
+					  g_segment_max_opp_idx) - g_segment_max_opp_idx);
 
-		return 0;
+	return 0;
 }
 
 /*
@@ -1296,23 +1376,30 @@ static ssize_t mt_gpufreq_aging_test_proc_write(struct file *file,
 
 	buf[len] = '\0';
 
+	mutex_lock(&mt_gpufreq_power_lock);
 	mutex_lock(&mt_gpufreq_lock);
 	if (!kstrtouint(buf, 10, &value)) {
 		if (!value || !(value-1)) {
 			ret = 0;
-			if (g_enable_aging_test ^ value) {
-				if (value) {
-					g_enable_aging_test = 1;
-					__mt_gpufreq_update_aging(true);
-				} else {
-					g_enable_aging_test = 0;
-					__mt_gpufreq_update_aging(false);
+			if (g_enable_aging_test != value) {
+				g_enable_aging_test = value;
+				if (!gpufreq_valid_boundary(g_segment_max_opp_idx)) {
+					g_enable_aging_test = !value;
+					ret = -ERANGE;
+					goto unlock;
 				}
+				__mt_gpufreq_apply_volt_offset(0, g_max_opp_idx_num,
+							      g_segment_max_opp_idx);
 				__mt_gpufreq_cal_sb_opp_index();
+				__mt_gpufreq_resync_power_table();
+				gpufreq_refresh_limits();
+				__mt_gpufreq_sync_current();
 			}
 		}
 	}
+unlock:
 	mutex_unlock(&mt_gpufreq_lock);
+	mutex_unlock(&mt_gpufreq_power_lock);
 
 	out:
 	return (ret < 0) ? ret : count;
@@ -1540,6 +1627,10 @@ static ssize_t mt_gpufreq_fixed_freq_volt_proc_write(struct file *file,
 			goto out;
 		}
 		mutex_lock(&mt_gpufreq_lock);
+		if (fixed_freq > g_opp_table[g_segment_max_opp_idx].gpufreq_khz) {
+			mutex_unlock(&mt_gpufreq_lock);
+			return -ERANGE;
+		}
 		if ((fixed_freq == 0) && (fixed_volt == 0)) {
 			fixed_freq =
 			g_opp_table[g_segment_min_opp_idx].gpufreq_khz;
@@ -1555,6 +1646,7 @@ static ssize_t mt_gpufreq_fixed_freq_volt_proc_write(struct file *file,
 			}
 			g_fixed_freq = 0;
 			g_fixed_volt = 0;
+			g_cur_opp_idx = g_segment_min_opp_idx;
 			g_fixed_freq_volt_state = false;
 		} else {
 			g_cur_opp_freq = __mt_gpufreq_get_cur_freq();
@@ -1575,59 +1667,104 @@ static ssize_t mt_gpufreq_fixed_freq_volt_proc_write(struct file *file,
 	return (ret < 0) ? ret : count;
 }
 
-/*
- * PROCFS : GPU frequency offset
+/* Called with the power and DVFS locks held, in that order. */
+static unsigned int gpufreq_power_limit_idx(unsigned int budget)
+{
+	unsigned int i = g_segment_max_opp_idx;
+
+	if (budget)
+		while (i < g_segment_min_opp_idx &&
+		       g_power_table[i].gpufreq_power > budget)
+			i++;
+	return i;
+}
+
+static void gpufreq_refresh_limits(void)
+{
+	g_limited_idx_array[IDX_THERMAL_PROTECT_LIMITED] =
+		gpufreq_power_limit_idx(g_thermal_protect_power);
+	g_limited_idx_array[IDX_PBM_LIMITED] =
+		gpufreq_power_limit_idx(g_pbm_limited_power);
+	__mt_gpufreq_update_max_limited_idx();
+}
+
+/* The requested MHz delta always refers to the original segment ceiling.
+ * A negative delta is a cap, so round down across uneven stock intervals.
  */
+static int gpufreq_first_opp(int mhz)
+{
+	int first = g_stock_max_opp_idx;
+	int top = g_opp_table_default[first].gpufreq_khz / 1000;
+
+	if (mhz > 0) {
+		if (mhz > GPU_OC_OPPS * GPU_OC_STEP_MHZ ||
+		    mhz % GPU_OC_STEP_MHZ)
+			return -EINVAL;
+		return first - mhz / GPU_OC_STEP_MHZ;
+	}
+
+	if (mhz < (int)g_opp_table_default[g_segment_min_opp_idx].gpufreq_khz /
+		   1000 - top)
+		return -ERANGE;
+	while (first < g_segment_min_opp_idx &&
+	       g_opp_table_default[first].gpufreq_khz > (top + mhz) * 1000)
+		first++;
+	return first;
+}
+
+static bool gpufreq_valid_boundary(unsigned int first)
+{
+	return first >= g_stock_max_opp_idx ||
+		gpufreq_offset_voltage(first, first) >=
+		gpufreq_offset_voltage(g_stock_max_opp_idx, first);
+}
+
+static int gpufreq_change_ceiling(int mhz)
+{
+	int first, ret = 0;
+
+	mutex_lock(&mt_gpufreq_power_lock);
+	mutex_lock(&mt_gpufreq_lock);
+	first = gpufreq_first_opp(mhz);
+	if (first < 0) {
+		ret = first;
+		goto out;
+	}
+	if (!gpufreq_valid_boundary(first)) {
+		ret = -ERANGE;
+		goto out;
+	}
+	if (g_fixed_freq_volt_state || g_DVFS_is_paused_by_ptpod) {
+		ret = -EBUSY;
+		goto out;
+	}
+	g_freq_offset_mhz = mhz;
+	if (first == g_segment_max_opp_idx)
+		goto out;
+
+	/* A new peak changes the voltages of the other OC entries too. */
+	if (first < g_stock_max_opp_idx ||
+	    g_segment_max_opp_idx < g_stock_max_opp_idx) {
+		__mt_gpufreq_apply_volt_offset(0, g_stock_max_opp_idx, first);
+		__mt_gpufreq_cal_sb_opp_index();
+		__mt_gpufreq_resync_power_table();
+	}
+	WRITE_ONCE(g_segment_max_opp_idx, first);
+	if (g_keep_opp_freq_state && g_keep_opp_freq_idx < first)
+		g_keep_opp_freq_state = false;
+	gpufreq_refresh_limits();
+	__mt_gpufreq_sync_current();
+out:
+	mutex_unlock(&mt_gpufreq_lock);
+	mutex_unlock(&mt_gpufreq_power_lock);
+	return ret;
+}
+
 static int __mt_gpufreq_set_freq_offset(int value)
 {
-	int i;
-	int max_orig_idx;
-	int start_idx;
-	int new_top_f;
-	int new_bot_f;
-	int num;
-	int steps;
-
-	if (!g_opp_table || !g_opp_table_default || !g_max_opp_idx_num)
+	if (!g_opp_table || !g_power_table || !g_max_opp_idx_num)
 		return -EAGAIN;
-
-	start_idx    = g_segment_max_opp_idx;
-	max_orig_idx = g_max_opp_idx_num - 1;
-	new_top_f    = g_opp_table_default[start_idx].gpufreq_khz + (value * 1000);
-	new_bot_f    = g_opp_table_default[max_orig_idx].gpufreq_khz;
-
-	if (new_top_f <= new_bot_f) {
-		gpufreq_pr_info(
-			"@%s: freq offset %d MHz would invert OPP table, rejected\n",
-			__func__, value);
-		return -EINVAL;
-	}
-
-	mutex_lock(&mt_gpufreq_lock);
-	g_freq_offset_mhz = value;
-
-	num   = new_top_f - new_bot_f;
-	steps = max_orig_idx - start_idx;
-
-	for (i = start_idx; i <= max_orig_idx; i++) {
-		int step_idx = i - start_idx;
-		int offset = (steps > 0) ? ((num * step_idx) / steps) : 0;
-
-		g_opp_table[i].gpufreq_khz = new_top_f - offset;
-	}
-
-	for (i = 0; i < start_idx; i++)
-		g_opp_table[i].gpufreq_khz =
-		g_opp_table_default[i].gpufreq_khz + (value * 1000);
-
-	__mt_gpufreq_cal_sb_opp_index();
-	__mt_gpufreq_resync_power_table();
-
-	mutex_unlock(&mt_gpufreq_lock);
-
-	mt_gpufreq_target(g_cur_opp_idx, true);
-	ged_dvfs_notify_freq_table_update();
-	return 0;
+	return ged_dvfs_update_freq_table(gpufreq_change_ceiling, value);
 }
 
 static int mt_gpufreq_freq_offset_proc_show(struct seq_file *m, void *v)
@@ -1658,62 +1795,140 @@ static ssize_t mt_gpufreq_freq_offset_proc_write(struct file *file,
 	return (ret < 0) ? ret : count;
 }
 
-static int __mt_gpufreq_set_volt_offset(int value)
+static int gpufreq_set_voltage_setting(int *setting, int value)
 {
-	if (!g_opp_table || !g_opp_table_default || !g_max_opp_idx_num)
+	bool oc = setting == &g_overvolt_offset_mv ||
+		  setting == &gpufreq_overvolt_taper;
+	int old, ret = 0;
+
+	if (!g_opp_table || !g_power_table || !g_max_opp_idx_num)
 		return -EAGAIN;
 
-	if (value > GPU_VOLT_OFFSET_MAX_MV || value < GPU_VOLT_OFFSET_MIN_MV) {
-		gpufreq_pr_info(
-			"@%s: volt offset %d mV outside allowed range [%d, %d] mV, rejected\n",
-			__func__, value, GPU_VOLT_OFFSET_MIN_MV, GPU_VOLT_OFFSET_MAX_MV);
-		return -EINVAL;
-	}
-
+	mutex_lock(&mt_gpufreq_power_lock);
 	mutex_lock(&mt_gpufreq_lock);
-	g_volt_offset_mv = value;
-	__mt_gpufreq_apply_volt_offset(value);
+	old = *setting;
+	*setting = value;
+	if (oc && g_segment_max_opp_idx >= g_stock_max_opp_idx)
+		goto out;
+	if (setting == &gpufreq_undervolt_taper && g_volt_offset_mv >= 0)
+		goto out;
+	if (!gpufreq_valid_boundary(g_segment_max_opp_idx)) {
+		*setting = old;
+		ret = -ERANGE;
+		goto out;
+	}
+	/* A stock voltage change also moves the start of the OC curve. */
+	__mt_gpufreq_apply_volt_offset(0, oc ? g_stock_max_opp_idx :
+				       g_max_opp_idx_num, g_segment_max_opp_idx);
 	__mt_gpufreq_cal_sb_opp_index();
 	__mt_gpufreq_resync_power_table();
+	gpufreq_refresh_limits();
+	__mt_gpufreq_sync_current();
+out:
 	mutex_unlock(&mt_gpufreq_lock);
+	mutex_unlock(&mt_gpufreq_power_lock);
+	return ret;
+}
 
-	mt_gpufreq_target(g_cur_opp_idx, true);
+static int __mt_gpufreq_set_volt_offset(int value, bool oc)
+{
+	if (value > GPU_VOLT_OFFSET_MAX_MV || value < GPU_VOLT_OFFSET_MIN_MV)
+		return -EINVAL;
+
+	return gpufreq_set_voltage_setting(oc ? &g_overvolt_offset_mv :
+					    &g_volt_offset_mv, value);
+}
+
+static int mt_gpufreq_undervolt_taper_proc_show(struct seq_file *m, void *v)
+{
+	int taper = READ_ONCE(gpufreq_undervolt_taper);
+
+	seq_printf(m, "%d.%d\n", taper / 10, taper % 10);
 	return 0;
 }
 
-static int mt_gpufreq_volt_offset_proc_show(struct seq_file *m, void *v)
+static int mt_gpufreq_overvolt_taper_proc_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "GPU volt_offset_mv = %d\n", g_volt_offset_mv);
+	int taper = READ_ONCE(gpufreq_overvolt_taper);
+
+	seq_printf(m, "%d.%d\n", taper / 10, taper % 10);
 	return 0;
 }
 
-static ssize_t mt_gpufreq_volt_offset_proc_write(struct file *file,
-												 const char __user *buffer, size_t count, loff_t *pos)
+static ssize_t gpufreq_write_taper(const char __user *buf, size_t count,
+				    int *setting)
 {
-	char buf[64];
-	unsigned int len = 0;
-	int value = 0;
-	int ret = -EFAULT;
+	char input[5];
+	int value, ret;
 
-	len = (count < (sizeof(buf) - 1)) ? count : (sizeof(buf) - 1);
+	if (!count || count >= sizeof(input))
+		return -EINVAL;
+	if (copy_from_user(input, buf, count))
+		return -EFAULT;
+	if (memchr(input, '\0', count))
+		return -EINVAL;
+	input[count] = '\0';
+	value = gpufreq_parse_taper(input);
+	if (value < 0)
+		return value;
+	ret = gpufreq_set_voltage_setting(setting, value);
+	return ret ? ret : count;
+}
 
-	if (copy_from_user(buf, buffer, len))
-		goto out;
+static ssize_t mt_gpufreq_undervolt_taper_proc_write(struct file *file,
+		const char __user *buf, size_t count, loff_t *pos)
+{
+	return gpufreq_write_taper(buf, count, &gpufreq_undervolt_taper);
+}
 
-	buf[len] = '\0';
+static ssize_t mt_gpufreq_overvolt_taper_proc_write(struct file *file,
+		const char __user *buf, size_t count, loff_t *pos)
+{
+	return gpufreq_write_taper(buf, count, &gpufreq_overvolt_taper);
+}
 
-	if (kstrtoint(buf, 10, &value) == 0)
-		ret = __mt_gpufreq_set_volt_offset(value);
+static int mt_gpufreq_undervolt_offset_proc_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "GPU undervolt_offset_mv = %d\n", g_volt_offset_mv);
+	return 0;
+}
 
-	out:
-	return (ret < 0) ? ret : count;
+static int mt_gpufreq_overvolt_offset_proc_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "GPU overvolt_offset_mv = %d\n", g_overvolt_offset_mv);
+	return 0;
+}
+
+static ssize_t gpufreq_write_voltage(const char __user *buf, size_t count,
+				      bool oc)
+{
+	int value, ret;
+
+	ret = kstrtoint_from_user(buf, count, 10, &value);
+	if (!ret)
+		ret = __mt_gpufreq_set_volt_offset(value, oc);
+	return ret ? ret : count;
+}
+
+static ssize_t mt_gpufreq_undervolt_offset_proc_write(struct file *file,
+		const char __user *buf, size_t count, loff_t *pos)
+{
+	return gpufreq_write_voltage(buf, count, false);
+}
+
+static ssize_t mt_gpufreq_overvolt_offset_proc_write(struct file *file,
+		const char __user *buf, size_t count, loff_t *pos)
+{
+	return gpufreq_write_voltage(buf, count, true);
 }
 
 static bool g_gpufreq_ready;
 static bool g_boot_volt_pending;
+static bool g_boot_overvolt_pending;
 static bool g_boot_freq_pending;
 static bool g_boot_vsram_pending;
 static int g_boot_volt_mv;
+static int g_boot_overvolt_mv;
 static int g_boot_freq_mhz;
 static int g_boot_vsram_mv;
 
@@ -1735,9 +1950,22 @@ int gpufreq_set_volt_offset(int mv)
 	if (mv == 0 && g_volt_offset_mv == 0)
 		return 0;
 
-	return __mt_gpufreq_set_volt_offset(mv);
+	return __mt_gpufreq_set_volt_offset(mv, false);
 }
 EXPORT_SYMBOL(gpufreq_set_volt_offset);
+
+int gpufreq_set_overvolt_offset(int mv)
+{
+	if (mv > GPU_VOLT_OFFSET_MAX_MV || mv < GPU_VOLT_OFFSET_MIN_MV)
+		return -EINVAL;
+	if (!g_gpufreq_ready) {
+		g_boot_overvolt_mv = mv;
+		g_boot_overvolt_pending = true;
+		return 0;
+	}
+	return __mt_gpufreq_set_volt_offset(mv, true);
+}
+EXPORT_SYMBOL(gpufreq_set_overvolt_offset);
 
 int gpufreq_set_freq_offset(int mhz)
 {
@@ -1760,20 +1988,27 @@ static void __mt_gpufreq_apply_boot_offsets(void)
 
 	g_gpufreq_ready = true;
 
-	if (g_boot_freq_pending) {
-		g_boot_freq_pending = false;
-		ret = gpufreq_set_freq_offset(g_boot_freq_mhz);
-		if (ret)
-			gpufreq_pr_err("@%s: boot freq offset %d MHz failed (%d)\n",
-				       __func__, g_boot_freq_mhz, ret);
-	}
-
 	if (g_boot_volt_pending) {
 		g_boot_volt_pending = false;
 		ret = gpufreq_set_volt_offset(g_boot_volt_mv);
 		if (ret)
 			gpufreq_pr_err("@%s: boot volt offset %d mV failed (%d)\n",
 				       __func__, g_boot_volt_mv, ret);
+	}
+
+	if (g_boot_overvolt_pending) {
+		g_boot_overvolt_pending = false;
+		ret = gpufreq_set_overvolt_offset(g_boot_overvolt_mv);
+		if (ret)
+			gpufreq_pr_err("boot OC voltage offset failed (%d)\n", ret);
+	}
+
+	if (g_boot_freq_pending) {
+		g_boot_freq_pending = false;
+		ret = gpufreq_set_freq_offset(g_boot_freq_mhz);
+		if (ret)
+			gpufreq_pr_err("@%s: boot freq offset %d MHz failed (%d)\n",
+				       __func__, g_boot_freq_mhz, ret);
 	}
 
 	if (g_boot_vsram_pending) {
@@ -1888,7 +2123,10 @@ out:
  * PROCFS : initialization
  */
 PROC_FOPS_RW(gpufreq_freq_offset);
-PROC_FOPS_RW(gpufreq_volt_offset);
+PROC_FOPS_RW(gpufreq_undervolt_offset);
+PROC_FOPS_RW(gpufreq_undervolt_taper);
+PROC_FOPS_RW(gpufreq_overvolt_offset);
+PROC_FOPS_RW(gpufreq_overvolt_taper);
 PROC_FOPS_RW(gpufreq_vsram_offset);
 PROC_FOPS_RW(gpufreq_opp_stress_test);
 PROC_FOPS_RW(gpufreq_power_limited);
@@ -1920,7 +2158,10 @@ static int __mt_gpufreq_create_procfs(void)
 		PROC_ENTRY(gpufreq_sb_idx),
 		PROC_ENTRY(gpufreq_aging_test),
 		PROC_ENTRY(gpufreq_freq_offset),
-		PROC_ENTRY(gpufreq_volt_offset),
+		PROC_ENTRY(gpufreq_undervolt_offset),
+		PROC_ENTRY(gpufreq_undervolt_taper),
+		PROC_ENTRY(gpufreq_overvolt_offset),
+		PROC_ENTRY(gpufreq_overvolt_taper),
 		PROC_ENTRY(gpufreq_vsram_offset),
 	};
 
@@ -1945,178 +2186,203 @@ static int __mt_gpufreq_create_procfs(void)
  * ===============================================
  */
 
-/*
- * Apply a persistent mV offset to every entry in the live OPP table,
- * recalculating VSRAM accordingly. Called by restore_default_volt(),
- * update_volt(), and the gpufreq_volt_offset proc write so that all
- * three paths stay in sync. Must be called with mt_gpufreq_lock held.
- */
-static void __mt_gpufreq_apply_volt_offset(int offset_mv)
+static int gpufreq_stock_voltage(unsigned int i)
 {
-	static const int gpu_curve_1_6[32] = {
-		0, 4, 13, 24, 39, 55, 74, 95, 117, 142, 168, 195, 224, 255,
-		287, 321, 355, 392, 429, 468, 508, 549, 592, 635, 680, 726,
-		773, 821, 870, 920, 972, 1024
-	};
-	int i;
-	int max_orig_idx = g_max_opp_idx_num - 1;
-	int volt_offset  = offset_mv * 100; /* mV → 10uV units */
+	int volt = g_opp_table_default[i].gpufreq_volt;
 
-	int stock_bot_volt = g_opp_table_default[max_orig_idx].gpufreq_volt;
-	int floor_v        = stock_bot_volt + volt_offset;
-	int V_top, V_range;
+	if (g_enable_aging_test)
+		volt -= i < GPU_OC_OPPS + 10 ? 1875 :
+			i < GPU_OC_OPPS + 17 ? 1250 : 625;
 
-	if (floor_v < 60000)
-		floor_v = 60000;
+	return volt;
+}
 
-	V_top   = g_opp_table_default[0].gpufreq_volt + volt_offset;
+/* Q30 arithmetic keeps the product of two values in [0, 1] within u64.
+ * Only used when rebuilding the table, never on a DVFS transition.
+ */
+#define GPU_TAPER_ONE (1U << 30)
 
-	/*
-	 * Bug fix: V_range goes negative when a large negative offset pushes
-	 * V_top below floor_v. Guard it so the curve always produces voltages
-	 * at or above the floor rather than a corrupted staircase.
-	 */
-	if (V_top < floor_v)
-		V_top = floor_v;
-	V_range = V_top - floor_v;
+static u32 gpufreq_pow_q30(u32 base, unsigned int exponent)
+{
+	u32 result = GPU_TAPER_ONE;
 
-	/* Rebuild voltage curve */
-	for (i = 0; i <= max_orig_idx; i++) {
-		int x        = (max_orig_idx > 0) ?
-		((max_orig_idx - i) * 31 / max_orig_idx) : 31;
-		int raw_v    = floor_v + (gpu_curve_1_6[x] * V_range) / 1024;
-		int new_volt = ((raw_v + 312) / 625) * 625;
-
-		if (new_volt < floor_v)
-			new_volt = floor_v;
-		g_opp_table[i].gpufreq_volt = new_volt;
+	while (exponent) {
+		if (exponent & 1)
+			result = ((u64)result * base) >> 30;
+		base = ((u64)base * base) >> 30;
+		exponent >>= 1;
 	}
+	return result;
+}
 
-	/* Monotonicity pass (higher OPP index = lower freq = lower volt) */
-	for (i = max_orig_idx - 1; i >= 0; i--) {
-		if (g_opp_table[i].gpufreq_volt <= g_opp_table[i + 1].gpufreq_volt)
-			g_opp_table[i].gpufreq_volt = g_opp_table[i + 1].gpufreq_volt + 625;
+/* x^(n/10) = (tenth_root(x))^n. Find the root by bisection on [0, 1]. */
+static u32 gpufreq_taper_weight(u32 x, unsigned int tenths)
+{
+	u32 lo = 0, hi = GPU_TAPER_ONE;
+
+	if (!(tenths % 10))
+		return gpufreq_pow_q30(x, tenths / 10);
+
+	while (hi - lo > 1) {
+		u32 mid = lo + (hi - lo) / 2;
+
+		if (gpufreq_pow_q30(mid, 10) <= x)
+			lo = mid;
+		else
+			hi = mid;
 	}
+	return gpufreq_pow_q30(lo, tenths);
+}
 
-	/*
-	 * Bug fix: the original code used a custom VSRAM exponential curve here.
-	 * __mt_gpufreq_cal_sb_opp_index() does an exact equality scan for
-	 * g_fixed_vsram_volt to find its springboard pivot. The custom curve
-	 * never produces that exact value, so the scan always fails and the
-	 * springboard table is corrupted — GPU can brown-out on OPP transitions.
-	 * Use __mt_gpufreq_get_vsram_by_target_volt() instead, which is the same
-	 * function used by update_volt() and the aging code, and which correctly
-	 * keeps VSRAM on the VGPU relation (see VSRAM_VGPU_DIFF_BASE).
+/* Keep the stock endpoints fixed when the clock is capped. */
+static int gpufreq_stock_undervolt(int volt, int cut)
+{
+	int low = gpufreq_stock_voltage(g_segment_min_opp_idx);
+	int high = gpufreq_stock_voltage(g_stock_max_opp_idx);
+	int span = high - low;
+	int pos = volt - low;
+	u32 x, weight;
+
+	if (span <= 0 || pos <= 0)
+		return 0;
+
+	/* The maximum slope of x^p is p. A cut above span / p would
+	 * make voltage fall as frequency rises near the top of the curve.
 	 */
-	for (i = 0; i <= max_orig_idx; i++) {
+	cut = min(cut, span * 10 / gpufreq_undervolt_taper);
+	if (pos >= span)
+		return cut;
+
+	x = div_u64((u64)pos * GPU_TAPER_ONE, span);
+	weight = gpufreq_taper_weight(x, gpufreq_undervolt_taper);
+	return ((u64)cut * weight + GPU_TAPER_ONE / 2) >> 30;
+}
+
+static int gpufreq_round_voltage(int volt)
+{
+	return DIV_ROUND_CLOSEST(max(volt, GPU_VOLT_FLOOR), 625) * 625;
+}
+
+static int gpufreq_adjusted_stock_voltage(unsigned int i)
+{
+	int volt = gpufreq_stock_voltage(i);
+	int offset = g_volt_offset_mv * 100;
+
+	if (offset < 0)
+		offset = -gpufreq_stock_undervolt(volt, -offset);
+	return gpufreq_round_voltage(volt + offset);
+}
+
+static unsigned int gpufreq_offset_voltage(unsigned int i, unsigned int first)
+{
+	unsigned int stock = g_stock_max_opp_idx;
+	int base, peak, span, bin_rise, steps, rank, count, rise;
+	u32 x, weight;
+
+	if (i >= stock)
+		return gpufreq_adjusted_stock_voltage(i);
+	if (first >= stock)
+		return g_opp_table_default[i].gpufreq_volt;
+
+	/* The peak keeps its original reference even with a stock undervolt.
+	 * Hidden entries above it are never used for interpolation.
+	 */
+	peak = gpufreq_round_voltage((int)g_opp_table_default[first].gpufreq_volt +
+				      g_overvolt_offset_mv * 100);
+	if (i <= first)
+		return peak;
+
+	base = gpufreq_adjusted_stock_voltage(stock);
+	span = peak - base;
+
+	/* Lower speed grades already have distinct factory voltages above
+	 * their ceiling. Keep those differences and taper just the offsets
+	 * when the endpoints allow it. On the 1 GHz grades bin_rise is zero.
+	 */
+	bin_rise = g_opp_table_default[first].gpufreq_volt -
+		   g_opp_table_default[stock].gpufreq_volt;
+	if (bin_rise && span >= bin_rise) {
+		base += g_opp_table_default[i].gpufreq_volt -
+			g_opp_table_default[stock].gpufreq_volt;
+		span -= bin_rise;
+	}
+	if (span <= 0)
+		return base;
+
+	/* V = base + span * x^taper. OC bins are equidistant, so the
+	 * index ratio is the frequency ratio. Round once in PMIC steps.
+	 */
+	rank = stock - i;
+	count = stock - first;
+	x = div_u64((u64)rank * GPU_TAPER_ONE, count);
+	weight = gpufreq_taper_weight(x, gpufreq_overvolt_taper);
+	steps = span / 625;
+	rise = ((u64)steps * weight + GPU_TAPER_ONE / 2) >> 30;
+
+	/* Keep the first OC bin above stock and avoid moving a tie to the
+	 * next bin when there is room for one PMIC step per frequency.
+	 * With only one step available, reserve it for the peak.
+	 */
+	if (!bin_rise)
+		rise = max(rise, steps >= count ? rank : 1);
+	return base + min(rise, steps - 1) * 625;
+}
+
+static void __mt_gpufreq_apply_volt_offset(unsigned int start, unsigned int end,
+					   unsigned int first)
+{
+	unsigned int i;
+
+	for (i = start; i < end; i++) {
+		unsigned int volt = gpufreq_offset_voltage(i, first);
+
+		g_opp_table[i].gpufreq_volt = volt;
 		g_opp_table[i].gpufreq_vsram =
-		__mt_gpufreq_get_vsram_by_target_volt(g_opp_table[i].gpufreq_volt);
-	}
-
-	gpufreq_pr_debug("@%s: applied volt offset %d mV to all OPPs\n",
-					 __func__, offset_mv);
-}
-
-/*
- * Update aging margin setting
- */
-void __mt_gpufreq_update_aging(bool apply_aging_setting)
-{
-	int i;
-	int aging_margin_idx = 17;
-
-	if (apply_aging_setting) {
-		for (i = 0; i < g_max_opp_idx_num; i++) {
-			if (i >= 0 && i <= 9)
-				g_opp_table[i].gpufreq_volt -= 1875;
-			else if (i >= 10 && i <= (aging_margin_idx - 1))
-				g_opp_table[i].gpufreq_volt -= 1250;
-			else if (i >= aging_margin_idx && i <= 31)
-				g_opp_table[i].gpufreq_volt -= 625;
-
-			g_opp_table[i].gpufreq_vsram =
-			__mt_gpufreq_get_vsram_by_target_volt(g_opp_table[i].gpufreq_volt);
-
-			gpufreq_pr_debug("@%s: update aging setting %d: g_opp_table[%d].gpufreq_volt = %d, gpufreq_vsram = %d\n",
-							 __func__, apply_aging_setting,
-					i, g_opp_table[i].gpufreq_volt,
-					g_opp_table[i].gpufreq_vsram);
-		}
-	} else {
-		for (i = 0; i < g_max_opp_idx_num; i++) {
-			if (i >= 0 && i <= 9)
-				g_opp_table[i].gpufreq_volt += 1875;
-			else if (i >= 10 && i <= (aging_margin_idx - 1))
-				g_opp_table[i].gpufreq_volt += 1250;
-			else if (i >= aging_margin_idx && i <= 31)
-				g_opp_table[i].gpufreq_volt += 625;
-
-			g_opp_table[i].gpufreq_vsram =
-			__mt_gpufreq_get_vsram_by_target_volt(g_opp_table[i].gpufreq_volt);
-
-			gpufreq_pr_debug("@%s: update aging setting %d: g_opp_table[%d].gpufreq_volt = %d, gpufreq_vsram = %d\n",
-							 __func__, apply_aging_setting,
-					i, g_opp_table[i].gpufreq_volt,
-					g_opp_table[i].gpufreq_vsram);
-		}
+			__mt_gpufreq_get_vsram_by_target_volt(volt);
 	}
 }
 
-/*
- * calculate springboard opp index to avoid buck variation,
- * the voltage between VGPU and VSRAM_GPU must be in 100mV ~ 250mV
- * (Vgpu +8%~-6.25%, Vgpu_sram +-47mv)
+/* Account for the actual VSRAM at each OPP. A fixed 850 mV pivot need
+ * not exist after a voltage offset. The rail switch splits large gaps.
  */
 static void __mt_gpufreq_cal_sb_opp_index(void)
 {
-	int i, j, diff;
-	int min_vsram_idx = g_max_opp_idx_num - 1;
+	int i, j;
 
-	/* find 0.85 index */
 	for (i = 0; i < g_max_opp_idx_num; i++) {
-		if (g_opp_table[i].gpufreq_vsram
-			== g_fixed_vsram_volt) {
-			min_vsram_idx = i;
-		break;
-			}
-	}
-
-	gpufreq_pr_debug("@%s: min_vsram_idx: %d\n",
-					 __func__, min_vsram_idx);
-
-	/* build up table */
-	for (i = 0; i < g_max_opp_idx_num; i++) {
-		g_opp_sb_idx_up[i] = min_vsram_idx;
-		for (j = 0; j <= min_vsram_idx; j++) {
-			diff =
-			g_opp_table[i].gpufreq_volt + BUCK_DIFF_MAX;
-			if (g_opp_table[j].gpufreq_vsram <= diff) {
-				g_opp_sb_idx_up[i] = j;
+		for (j = 0; j < i - 1; j++)
+			if (g_opp_table[j].gpufreq_vsram <=
+			    g_opp_table[i].gpufreq_volt + BUCK_DIFF_MAX)
 				break;
-			}
-		}
-		gpufreq_pr_debug("@%s: g_opp_sb_idx_up[%d]: %d\n",
-						 __func__, i, g_opp_sb_idx_up[i]);
+		g_opp_sb_idx_up[i] = j;
+		for (j = g_max_opp_idx_num - 1; j > i + 1; j--)
+			if (g_opp_table[j].gpufreq_volt + BUCK_DIFF_MAX >=
+			    g_opp_table[i].gpufreq_vsram)
+				break;
+		g_opp_sb_idx_down[i] = j;
 	}
+}
 
-	/* build down table */
-	for (i = 0; i < g_max_opp_idx_num; i++) {
-		if (i >= min_vsram_idx)
-			g_opp_sb_idx_down[i] = g_max_opp_idx_num - 1;
-		else {
-			for (j = g_max_opp_idx_num - 1; j >= 0; j--) {
-				diff =
-				g_opp_table[i].gpufreq_vsram - BUCK_DIFF_MAX;
-				if (g_opp_table[j].gpufreq_volt >= diff) {
-					g_opp_sb_idx_down[i] = j;
-					break;
-				}
-			}
-		}
+/* Apply a changed voltage or a lower ceiling without racing another
+ * DVFS request. Changes made with the bucks off wait until power-on.
+ */
+static void __mt_gpufreq_sync_current(void)
+{
+	unsigned int idx = max(g_cur_opp_idx, g_max_limited_idx);
+	struct g_opp_table_info *opp;
 
-		gpufreq_pr_debug("@%s: g_opp_sb_idx_down[%d]: %d\n",
-						 __func__, i, g_opp_sb_idx_down[i]);
-	}
+	if (!g_volt_enable_state || g_fixed_freq_volt_state ||
+	    g_DVFS_is_paused_by_ptpod || !g_opp_table)
+		return;
+	opp = &g_opp_table[idx];
+	if (g_cur_opp_freq == opp->gpufreq_khz &&
+	    g_cur_opp_volt == opp->gpufreq_volt &&
+	    g_cur_opp_vsram_volt == opp->gpufreq_vsram)
+		return;
+	__mt_gpufreq_set(g_cur_opp_idx, idx, g_cur_opp_freq, opp->gpufreq_khz,
+			 g_cur_opp_volt, opp->gpufreq_volt,
+			 g_cur_opp_vsram_volt, opp->gpufreq_vsram);
+	g_cur_opp_idx = idx;
 }
 
 /*
@@ -2367,7 +2633,33 @@ static void __mt_gpufreq_volt_switch(unsigned int volt_old, unsigned int volt_ne
 	gpufreq_pr_debug("@%s: volt_new = %d, volt_old = %d, vsram_volt_new = %d, vsram_volt_old = %d\n",
 					 __func__, volt_new, volt_old, vsram_volt_new, vsram_volt_old);
 
-	if (volt_new > volt_old) {
+	/* Independent offsets can create a gap larger than one safe rail
+	 * transition, even at the same frequency. VSRAM headroom is at
+	 * most 150 mV, leaving 100 mV per step under BUCK_DIFF_MAX.
+	 */
+	while (volt_new > volt_old + 10000 || volt_old > volt_new + 10000) {
+		unsigned int next = volt_new > volt_old ?
+			volt_old + 10000 : volt_old - 10000;
+		unsigned int sram = __mt_gpufreq_get_vsram_by_target_volt(next);
+
+		__mt_gpufreq_volt_step(volt_old, next, vsram_volt_old, sram);
+		volt_old = next;
+		vsram_volt_old = sram;
+	}
+	__mt_gpufreq_volt_step(volt_old, volt_new, vsram_volt_old, vsram_volt_new);
+}
+
+static void __mt_gpufreq_volt_step(unsigned int volt_old, unsigned int volt_new,
+				   unsigned int vsram_volt_old, unsigned int vsram_volt_new)
+{
+	if (volt_new == volt_old) {
+		if (vsram_volt_new > vsram_volt_old)
+			__mt_gpufreq_vsram_gpu_volt_switch(VOLT_RISING,
+				g_vsram_sfchg_rrate, vsram_volt_old, vsram_volt_new);
+		else if (vsram_volt_new < vsram_volt_old)
+			__mt_gpufreq_vsram_gpu_volt_switch(VOLT_FALLING,
+				g_vsram_sfchg_frate, vsram_volt_old, vsram_volt_new);
+	} else if (volt_new > volt_old) {
 		if (vsram_volt_new > vsram_volt_old) {
 			__mt_gpufreq_vsram_gpu_volt_switch(VOLT_RISING, g_vsram_sfchg_rrate,
 											   vsram_volt_old, vsram_volt_new);
@@ -3019,37 +3311,33 @@ static void __mt_gpufreq_setup_opp_table(struct g_opp_table_info *freqs, int num
 	if (g_opp_table == NULL || g_opp_table_default == NULL)
 		return;
 
-	for (i = 0; i < num; i++) {
-		g_opp_table[i].gpufreq_khz = freqs[i].gpufreq_khz;
-		g_opp_table[i].gpufreq_volt = freqs[i].gpufreq_volt;
-		g_opp_table[i].gpufreq_vsram = freqs[i].gpufreq_vsram;
-
-		g_opp_table_default[i].gpufreq_khz = freqs[i].gpufreq_khz;
-		g_opp_table_default[i].gpufreq_volt = freqs[i].gpufreq_volt;
-		g_opp_table_default[i].gpufreq_vsram = freqs[i].gpufreq_vsram;
-
-		g_opp_table[i].gpufreq_vsram =
-		__mt_gpufreq_get_vsram_by_target_volt(g_opp_table[i].gpufreq_volt);
-		g_opp_table_default[i].gpufreq_vsram =
-		__mt_gpufreq_get_vsram_by_target_volt(g_opp_table_default[i].gpufreq_volt);
-
-		gpufreq_pr_debug("@%s: idx = %u, freq_khz = %u, volt = %u, vsram = %u\n",
-						 __func__, i, freqs[i].gpufreq_khz,
-				   freqs[i].gpufreq_volt, freqs[i].gpufreq_vsram);
-	}
-
-	/* setup segment max/min opp_idx */
+	BUILD_BUG_ON(ARRAY_SIZE(g_opp_table_segment) != NUM_OF_OPP_IDX);
+	g_stock_max_opp_idx = GPU_OC_OPPS;
 	if (g_segment_id == MT6767_SEGMENT)
-		g_segment_max_opp_idx = 15;
-	else if (g_segment_id == MT6769T_SEGMENT)
-		g_segment_max_opp_idx = 0;
-	else if (g_segment_id == MT6769Z_SEGMENT)
-		g_segment_max_opp_idx = 0;
-	else
-		g_segment_max_opp_idx = 7;
+		g_stock_max_opp_idx += 15;
+	else if (g_segment_id != MT6769T_SEGMENT &&
+		 g_segment_id != MT6769Z_SEGMENT)
+		g_stock_max_opp_idx += 7;
 
-	g_segment_min_opp_idx = 31;
+	/* Use the corresponding higher stock bin for each 25 MHz step.
+	 * Above the highest stock bin, hold its reference voltage until the
+	 * user explicitly requests an OC voltage adjustment.
+	 */
+	for (i = 0; i < num; i++) {
+		struct g_opp_table_info opp = freqs[i];
 
+		if (i < g_stock_max_opp_idx) {
+			opp.gpufreq_khz = freqs[g_stock_max_opp_idx].gpufreq_khz +
+				(g_stock_max_opp_idx - i) * GPU_OC_STEP_MHZ * 1000;
+			opp.gpufreq_volt = freqs[max_t(unsigned int, i,
+						       GPU_OC_OPPS)].gpufreq_volt;
+		}
+		opp.gpufreq_vsram =
+			__mt_gpufreq_get_vsram_by_target_volt(opp.gpufreq_volt);
+		g_opp_table_default[i] = g_opp_table[i] = opp;
+	}
+	g_segment_max_opp_idx = g_stock_max_opp_idx;
+	g_segment_min_opp_idx = num - 1;
 	g_max_opp_idx_num = num;
 	g_max_limited_idx = g_segment_max_opp_idx;
 	g_limiter = -1;
@@ -3132,7 +3420,7 @@ static void __mt_gpufreq_set_initial(void)
 	unsigned int cur_volt = 0;
 	unsigned int cur_freq = 0;
 	unsigned int cur_vsram_volt = 0;
-	unsigned int cur_bringp_idx = 18;
+	unsigned int cur_bringp_idx = GPU_OC_OPPS + 18;
 
 	mutex_lock(&mt_gpufreq_lock);
 
@@ -3328,7 +3616,7 @@ static void __mt_gpufreq_init_others(void)
 	#endif /* ifdef MT_GPUFREQ_STATIC_PWR_READY2USE */
 
 	#ifdef MT_GPUFREQ_LOW_BATT_VOLT_PROTECT
-	g_low_batt_limited_idx_lvl_0 = g_segment_max_opp_idx;
+	g_low_batt_limited_idx_lvl_0 = 0;
 	for (i = g_segment_max_opp_idx; i <= g_segment_min_opp_idx; i++) {
 		if (g_opp_table[i].gpufreq_khz <= MT_GPUFREQ_LOW_BATT_VOLT_LIMIT_FREQ) {
 			g_low_batt_limited_idx_lvl_2 = i;
@@ -3339,10 +3627,10 @@ static void __mt_gpufreq_init_others(void)
 	#endif /* ifdef MT_GPUFREQ_LOW_BATT_VOLT_PROTECT */
 
 	#ifdef MT_GPUFREQ_BATT_PERCENT_PROTECT
-	g_batt_percent_limited_idx_lvl_0 = g_segment_max_opp_idx;
+	g_batt_percent_limited_idx_lvl_0 = 0;
 	g_batt_percent_limited_idx_lvl_1 = g_segment_max_opp_idx;
 	for (i = g_segment_max_opp_idx; i <= g_segment_min_opp_idx; i++) {
-		if (g_opp_table[i].gpufreq_khz == MT_GPUFREQ_BATT_PERCENT_LIMIT_FREQ) {
+		if (g_opp_table[i].gpufreq_khz <= MT_GPUFREQ_BATT_PERCENT_LIMIT_FREQ) {
 			g_batt_percent_limited_idx_lvl_1 = i;
 			break;
 		}
@@ -3351,7 +3639,7 @@ static void __mt_gpufreq_init_others(void)
 	#endif /* ifdef MT_GPUFREQ_BATT_PERCENT_PROTECT */
 
 	#ifdef MT_GPUFREQ_BATT_OC_PROTECT
-	g_batt_oc_limited_idx_lvl_0 = g_segment_max_opp_idx;
+	g_batt_oc_limited_idx_lvl_0 = 0;
 	for (i = g_segment_max_opp_idx; i <= g_segment_min_opp_idx; i++) {
 		if (g_opp_table[i].gpufreq_khz <= MT_GPUFREQ_BATT_OC_LIMIT_FREQ) {
 			g_batt_oc_limited_idx_lvl_1 = i;
@@ -3362,7 +3650,7 @@ static void __mt_gpufreq_init_others(void)
 	#endif /* ifdef MT_GPUFREQ_BATT_OC_PROTECT */
 
 	for (i = 0; i < NUMBER_OF_LIMITED_IDX; i++)
-		g_limited_idx_array[i] = g_segment_max_opp_idx;
+		g_limited_idx_array[i] = 0;
 }
 
 /*
@@ -3397,8 +3685,8 @@ static int __mt_gpufreq_pdrv_probe(struct platform_device *pdev)
 	__mt_gpufreq_setup_opp_table(g_opp_table_segment,
 								 ARRAY_SIZE(g_opp_table_segment));
 
-	g_fixed_vsram_volt = FIXED_VSRAM_VOLT;
-	g_fixed_vsram_volt_threshold = FIXED_VSRAM_VOLT_THSRESHOLD;
+	if (!g_opp_table || !g_opp_table_default || !g_power_table)
+		return -ENOMEM;
 
 	/* init APMIXED base address */
 	g_apmixed_base = __mt_gpufreq_of_ioremap("mediatek,apmixed", 0);

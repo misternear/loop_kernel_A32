@@ -28,7 +28,6 @@
 DEFINE_MUTEX(g_mfg_lock);
 
 static void __iomem *g_MFG_base;
-static int g_curFreqID;
 
 /**
  * For GPU idle check
@@ -132,7 +131,7 @@ static int pm_callback_power_on_nolock(struct kbase_device *kbdev)
 #endif
 
 	/* Resume frequency before power off */
-	mtk_common_pm_mfg_active(g_curFreqID);
+	mtk_common_pm_mfg_active(mt_gpufreq_get_cur_real_opp_index());
 
 #ifdef MT_GPUFREQ_SRAM_DEBUG
 	aee_rr_rec_gpu_dvfs_status(0x7 | (aee_rr_curr_gpu_dvfs_status() & 0xF0));
@@ -165,7 +164,6 @@ static void pm_callback_power_off_nolock(struct kbase_device *kbdev)
 #endif
 
 	mtk_common_pm_mfg_idle();
-	g_curFreqID = mtk_common_ged_dvfs_get_last_commit_idx();
 
 #ifdef MT_GPUFREQ_SRAM_DEBUG
 	aee_rr_rec_gpu_dvfs_status(0xA | (aee_rr_curr_gpu_dvfs_status() & 0xF0));

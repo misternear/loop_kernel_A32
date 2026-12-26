@@ -59,7 +59,7 @@
 #ifdef GED_ENABLE_FB_DVFS
 spinlock_t gsGpuUtilLock;
 #endif
-static struct mutex gsDVFSLock;
+static DEFINE_MUTEX(gsDVFSLock);
 static struct mutex gsVSyncOffsetLock;
 
 static unsigned int g_iSkipCount;
@@ -254,7 +254,7 @@ static void ged_a06_record_loading(u64 start, u64 end, unsigned int loading)
 	sample->loading = loading;
 }
 
-static unsigned int ged_a06_loading(unsigned int current)
+static unsigned int ged_a06_loading(unsigned int current_load)
 {
 	u64 now = ged_get_time() >> 10;
 	u64 window = 8000000ULL >> 10;
@@ -273,7 +273,7 @@ static unsigned int ged_a06_loading(unsigned int current)
 		}
 	}
 	spin_unlock_irqrestore(&load_info_lock, flags);
-	return covered ? div64_u64(weighted, covered) : current;
+	return covered ? div64_u64(weighted, covered) : current_load;
 }
 
 static unsigned long g_policy_tar_freq;
@@ -364,6 +364,16 @@ static unsigned int g_tb_dvfs_margin_mode = CONFIGURE_TIMER_BASED_MODE;
 module_param(gx_tb_dvfs_margin, int, 0644);
 #endif /* GED_ENABLE_TIMER_BASED_DVFS_MARGIN */
 
+/* MT6768 can expose more OPPs at runtime. Keep allocation sizes stable. */
+static unsigned int ged_opp_capacity(void)
+{
+#if defined(CONFIG_MACH_MT6768) && defined(MTK_GPU_DVFS)
+	return mt_gpufreq_get_real_dvfs_table_num();
+#else
+	return mt_gpufreq_get_dvfs_table_num();
+#endif
+}
+
 static void _init_loading_ud_table(void)
 {
 	int i;
@@ -376,7 +386,7 @@ static void _init_loading_ud_table(void)
 #endif
 
 	if (!loading_ud_table)
-		loading_ud_table = ged_alloc(sizeof(struct ld_ud_table) * num);
+		loading_ud_table = ged_alloc(sizeof(struct ld_ud_table) * ged_opp_capacity());
 
 	for (i = 0; i < num; ++i) {
 		loading_ud_table[i].freq = mt_gpufreq_get_freq_by_idx(i);
@@ -396,7 +406,9 @@ static void _init_loading_ud_table(void)
 #endif
 	}
 
-	if (num >= 2)
+	if (num == 1)
+		loading_ud_table[0].down = 0;
+	else if (num >= 2)
 		loading_ud_table[num-1].down = loading_ud_table[num-2].down;
 }
 
@@ -767,7 +779,8 @@ unsigned long ged_dvfs_get_last_commit_idx(void)
 #ifdef CONFIG_MTK_GPU_OPP_STATS_SUPPORT
 void ged_opp_stat_step(void)
 {
-	g_aOppStat[g_ui32PreFreqID].uMem.aTrans[g_ui32CurFreqID]++;
+	if (g_ui32PreFreqID < g_num && g_ui32CurFreqID < g_num)
+		g_aOppStat[g_ui32PreFreqID].uMem.aTrans[g_ui32CurFreqID]++;
 }
 #endif
 
@@ -1812,11 +1825,10 @@ static void ged_dvfs_set_bottom_gpu_freq(unsigned int ui32FreqLevel)
 	if (gpu_debug_enable)
 		GED_LOGE("%s: freq = %d", __func__, ui32FreqLevel);
 
+	mutex_lock(&gsDVFSLock);
 	ui32MaxLevel = mt_gpufreq_get_dvfs_table_num() - 1;
 	if (ui32MaxLevel < ui32FreqLevel)
 		ui32FreqLevel = ui32MaxLevel;
-
-	mutex_lock(&gsDVFSLock);
 
 	/* 0 => The highest frequency */
 	/* table_num - 1 => The lowest frequency */
@@ -1855,11 +1867,10 @@ static void ged_dvfs_custom_boost_gpu_freq(unsigned int ui32FreqLevel)
 	if (gpu_debug_enable)
 		GED_LOGE("%s: freq = %d", __func__, ui32FreqLevel);
 
+	mutex_lock(&gsDVFSLock);
 	ui32MaxLevel = mt_gpufreq_get_dvfs_table_num() - 1;
 	if (ui32MaxLevel < ui32FreqLevel)
 		ui32FreqLevel = ui32MaxLevel;
-
-	mutex_lock(&gsDVFSLock);
 
 	/* 0 => The highest frequency */
 	/* table_num - 1 => The lowest frequency */
@@ -1881,11 +1892,10 @@ static void ged_dvfs_custom_ceiling_gpu_freq(unsigned int ui32FreqLevel)
 	if (gpu_debug_enable)
 		GED_LOGE("%s: freq = %d", __func__, ui32FreqLevel);
 
+	mutex_lock(&gsDVFSLock);
 	ui32MaxLevel = mt_gpufreq_get_dvfs_table_num() - 1;
 	if (ui32MaxLevel < ui32FreqLevel)
 		ui32FreqLevel = ui32MaxLevel;
-
-	mutex_lock(&gsDVFSLock);
 
 	/* 0 => The highest frequency */
 	/* table_num - 1 => The lowest frequency */
@@ -1905,7 +1915,7 @@ static unsigned int ged_dvfs_get_bottom_gpu_freq(void)
 {
 	unsigned int ui32MaxLevel = mt_gpufreq_get_dvfs_table_num() - 1;
 
-	return ui32MaxLevel - g_bottom_freq_id;
+	return ui32MaxLevel - min(ui32MaxLevel, g_bottom_freq_id);
 }
 
 static unsigned int ged_dvfs_get_custom_ceiling_gpu_freq(void)
@@ -2417,7 +2427,7 @@ void ged_dvfs_reset_opp_cost(int oppsize)
 {
 	int i;
 
-	if (g_aOppStat && oppsize > 0 && oppsize <= mt_gpufreq_get_dvfs_table_num()) {
+	if (g_aOppStat && oppsize > 0 && oppsize <= g_num) {
 		for (i = 0; i < oppsize; i++) {
 			if (g_aOppStat[i].uMem.aTrans) {
 				g_aOppStat[i].ui64Active = 0;
@@ -2436,7 +2446,7 @@ int ged_dvfs_query_opp_cost(struct GED_DVFS_OPP_STAT *psReport,
 
 	if (g_aOppStat && psReport &&
 		i32NumOpp > 0 &&
-		i32NumOpp <= mt_gpufreq_get_dvfs_table_num()) {
+		i32NumOpp <= g_num && i32NumOpp <= mt_gpufreq_get_dvfs_table_num()) {
 
 		memcpy(psReport, g_aOppStat,
 			i32NumOpp * sizeof(struct GED_DVFS_OPP_STAT));
@@ -2458,7 +2468,7 @@ void ged_dvfs_update_opp_cost(unsigned int loading,
 	unsigned int Active_us;
 	(void) cur_us;
 
-	if (g_aOppStat) {
+	if (g_aOppStat && idx < g_num) {
 		Active_us = (TSDiff_us * loading / 100);
 		/* update opp busy */
 		g_aOppStat[idx].ui64Active += Active_us;
@@ -2472,7 +2482,7 @@ int ged_dvfs_init_opp_cost(void)
 	int oppsize;
 	int i;
 
-	oppsize = mt_gpufreq_get_dvfs_table_num();
+	oppsize = ged_opp_capacity();
 
 	if (oppsize <= 0)
 		return -EPROBE_DEFER;
@@ -2493,7 +2503,7 @@ static void ged_dvfs_deinit_opp_cost(void)
 	int i;
 	int oppsize;
 
-	oppsize = mt_gpufreq_get_dvfs_table_num();
+	oppsize = g_num;
 
 	if (g_aOppStat) {
 		for (i = 0; i < oppsize; i++)
@@ -2532,7 +2542,6 @@ GED_ERROR ged_dvfs_probe(int pid)
 
 GED_ERROR ged_dvfs_system_init(void)
 {
-	mutex_init(&gsDVFSLock);
 	mutex_init(&gsVSyncOffsetLock);
 #ifdef GED_ENABLE_FB_DVFS
 	spin_lock_init(&gsGpuUtilLock);
@@ -2671,15 +2680,62 @@ module_param(g_gpu_timer_based_emu, uint, 0644);
 module_param(gpu_bw_err_debug, uint, 0644);
 #endif
 
-void ged_dvfs_notify_freq_table_update(void)
+static void ged_refresh_freq_table(void)
 {
-	mutex_lock(&gsDVFSLock);
 	if (loading_ud_table)
 		_init_loading_ud_table();
 	gpu_bottom_freq = mt_gpufreq_get_freq_by_idx(g_bottom_freq_id);
 	gpu_cust_boost_freq = mt_gpufreq_get_freq_by_idx(g_cust_boost_freq_id);
 	gpu_cust_upbound_freq = mt_gpufreq_get_freq_by_idx(g_cust_upbound_freq_id);
+}
+
+void ged_dvfs_notify_freq_table_update(void)
+{
+	mutex_lock(&gsDVFSLock);
+	ged_refresh_freq_table();
 	mutex_unlock(&gsDVFSLock);
 }
 EXPORT_SYMBOL(ged_dvfs_notify_freq_table_update);
+
+#ifdef CONFIG_MACH_MT6768
+/* Entries are added/removed only at the top. Preserve frequency limits
+ * by distance from the bottom, except for an unrestricted ceiling.
+ */
+static unsigned int ged_rebase_opp(unsigned int idx, int delta, int count)
+{
+	return clamp_t(int, (int)idx + delta, 0, count - 1);
+}
+
+int ged_dvfs_update_freq_table(int (*update)(int), int offset_mhz)
+{
+	int old_count, count, delta, ret;
+
+	/* Same lock order as a GED commit into gpufreq. */
+	mutex_lock(&gsDVFSLock);
+	old_count = mt_gpufreq_get_dvfs_table_num();
+	ret = update(offset_mhz);
+	count = mt_gpufreq_get_dvfs_table_num();
+	delta = count - old_count;
+	if (ret || !delta)
+		goto out;
+
+	g_bottom_freq_id = ged_rebase_opp(g_bottom_freq_id, delta, count);
+	g_cust_boost_freq_id = ged_rebase_opp(g_cust_boost_freq_id, delta, count);
+	if (g_cust_upbound_freq_id)
+		g_cust_upbound_freq_id = ged_rebase_opp(g_cust_upbound_freq_id,
+						       delta, count);
+	g_last_def_commit_freq_id = ged_rebase_opp(g_last_def_commit_freq_id,
+						   delta, count);
+	g_ui32PreFreqID = g_ui32CurFreqID = mt_gpufreq_get_cur_freq_index();
+	g_ged_dvfs_commit_idx = g_ui32CurFreqID;
+#ifdef CONFIG_MTK_GPU_OPP_STATS_SUPPORT
+	/* Relative indices now describe different frequencies. */
+	ged_dvfs_reset_opp_cost(g_num);
+#endif
+	ged_refresh_freq_table();
+out:
+	mutex_unlock(&gsDVFSLock);
+	return ret;
+}
+#endif
 

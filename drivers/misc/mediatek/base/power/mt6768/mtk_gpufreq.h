@@ -43,6 +43,7 @@ extern struct mutex g_mfg_lock;
  * MTK GPUFREQ API
  ****************************/
 extern unsigned int mt_gpufreq_get_cur_freq_index(void);
+extern unsigned int mt_gpufreq_get_cur_real_opp_index(void);
 extern unsigned int mt_gpufreq_get_cur_freq(void);
 extern unsigned int mt_gpufreq_get_cur_volt(void);
 extern unsigned int mt_gpufreq_get_dvfs_table_num(void);
@@ -101,6 +102,7 @@ extern void mt_gpufreq_input_boost_notify_registerCB(gpufreq_input_boost_notify 
 extern int mt_gpufreq_get_immed_gpu_temp(void);
 
 extern int gpufreq_set_volt_offset(int mv);
+extern int gpufreq_set_overvolt_offset(int mv);
 extern int gpufreq_set_freq_offset(int mhz);
 
 #endif /* _MT_GPUFREQ_H_ */

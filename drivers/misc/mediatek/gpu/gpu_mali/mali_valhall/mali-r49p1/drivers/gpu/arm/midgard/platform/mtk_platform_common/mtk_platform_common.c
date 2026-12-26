@@ -56,7 +56,7 @@ void mtk_common_pm_mfg_active(int resume_opp_idx)
 		mfg_pending_opp_idx = resume_opp_idx;
 	if (mfg_pending_opp_idx >= 0) {
 #if defined(CONFIG_MACH_MT6768)
-		mt_gpufreq_target(mfg_pending_opp_idx, false);
+		mt_gpufreq_target(mfg_pending_opp_idx, true);
 #else
 		mt_gpufreq_target(mfg_pending_opp_idx, KIR_POLICY);
 #endif
@@ -90,6 +90,10 @@ int mtk_common_gpufreq_commit(int opp_idx)
 		 * cur-freq-index diverge, causing the GPU freq to appear
 		 * stuck at a random value across power cycles. */
 		mfg_pending_opp_idx = opp_idx;
+#if defined(CONFIG_MACH_MT6768)
+		/* Keep a real index across changes to the visible OPP range. */
+		mfg_pending_opp_idx += mt_gpufreq_get_seg_max_opp_index();
+#endif
 		ret = 0;
 	}
 	mutex_unlock(&mfg_pm_lock);

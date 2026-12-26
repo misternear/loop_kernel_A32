@@ -15,13 +15,17 @@
  *
  *   loop_cmdline_offset.eem_l=-4 loop_cmdline_offset.eem_b=-6
  *   loop_cmdline_offset.eem_cci=-2
- *   loop_cmdline_offset.gpu_volt_mv=-30 loop_cmdline_offset.gpu_freq_mhz=0
+ *   loop_cmdline_offset.gpu_undervolt_mv=-30 loop_cmdline_offset.gpu_freq_mhz=0
+ *   loop_cmdline_offset.gpu_undervolt_taper=1.6
+ *   loop_cmdline_offset.gpu_overvolt_mv=0 loop_cmdline_offset.gpu_overvolt_taper=2.0
  *   loop_cmdline_offset.gpu_vsram_mv=-10
  *
  * eem_*   : PMIC steps (6.25 mV), -32..0. eem_det_set_offset() enforces
  *           the same range itself but returns void, so it is checked
  *           here too so that a bad value is reported.
- * gpu_*   : mV / MHz via gpufreq_set_{volt,freq,vsram}_offset() in
+ * gpu_undervolt_taper and gpu_overvolt_taper set the stock and OC
+ * exponents independently, from 1.0 to 3.0 in 0.1 steps.
+ * Other GPU parameters use mV / MHz via gpufreq_set_{volt,overvolt,freq,vsram}_offset() in
  *           mtk_gpufreq_core.c. Those queue the value until the gpufreq
  *           probe has built the OPP table. Without the core patch, drop
  *           the LOOP_GPUFREQ_SETTERS define and the params are accepted
@@ -48,8 +52,16 @@ extern void eem_det_set_offset(int det_id, int offset);
 #define LOOP_GPUFREQ_SETTERS
 #ifdef LOOP_GPUFREQ_SETTERS
 extern int gpufreq_set_volt_offset(int mv);
+extern int gpufreq_set_overvolt_offset(int mv);
 extern int gpufreq_set_freq_offset(int mhz);
 extern int gpufreq_set_vsram_offset(int mv);
+extern const struct kernel_param_ops gpufreq_taper_ops;
+extern int gpufreq_undervolt_taper;
+extern int gpufreq_overvolt_taper;
+module_param_cb(gpu_undervolt_taper, &gpufreq_taper_ops,
+		&gpufreq_undervolt_taper, 0444);
+module_param_cb(gpu_overvolt_taper, &gpufreq_taper_ops,
+		&gpufreq_overvolt_taper, 0444);
 #endif
 
 #undef pr_fmt
@@ -112,7 +124,9 @@ static const struct kernel_param_ops loop_param_ops = {
 	module_param_cb(_name, &loop_param_ops, &loop_##_name, 0444)
 
 #ifdef LOOP_GPUFREQ_SETTERS
-LOOP_PARAM(gpu_volt_mv, gpufreq_set_volt_offset,
+LOOP_PARAM(gpu_undervolt_mv, gpufreq_set_volt_offset,
+	   LOOP_GPU_VOLT_MIN_MV, LOOP_GPU_VOLT_MAX_MV);
+LOOP_PARAM(gpu_overvolt_mv, gpufreq_set_overvolt_offset,
 	   LOOP_GPU_VOLT_MIN_MV, LOOP_GPU_VOLT_MAX_MV);
 LOOP_PARAM(gpu_freq_mhz, gpufreq_set_freq_offset, INT_MIN, INT_MAX);
 /* range is enforced by the core (VSRAM_OFFSET_MIN_MV / _MAX_MV) */
@@ -124,7 +138,9 @@ static int loop_apply_nop(int value)
 	return 0;
 }
 
-LOOP_PARAM(gpu_volt_mv, loop_apply_nop,
+LOOP_PARAM(gpu_undervolt_mv, loop_apply_nop,
+	   LOOP_GPU_VOLT_MIN_MV, LOOP_GPU_VOLT_MAX_MV);
+LOOP_PARAM(gpu_overvolt_mv, loop_apply_nop,
 	   LOOP_GPU_VOLT_MIN_MV, LOOP_GPU_VOLT_MAX_MV);
 LOOP_PARAM(gpu_freq_mhz, loop_apply_nop, INT_MIN, INT_MAX);
 LOOP_PARAM(gpu_vsram_mv, loop_apply_nop, INT_MIN, INT_MAX);
@@ -146,7 +162,8 @@ LOOP_EEM_PARAM(eem_cci, EEM_DET_CCI);
 #endif
 
 static struct loop_param *const loop_params[] = {
-	&loop_gpu_volt_mv,
+	&loop_gpu_undervolt_mv,
+	&loop_gpu_overvolt_mv,
 	&loop_gpu_freq_mhz,
 	&loop_gpu_vsram_mv,
 #if IS_ENABLED(CONFIG_MTK_PTPOD)

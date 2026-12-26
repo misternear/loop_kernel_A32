@@ -49,6 +49,17 @@ ssize_t gpu_clock_show(struct kobject *kobj,
 
 static KOBJ_ATTR_RO(gpu_clock);
 
+/* Take one snapshot of the mutable first index for all array accesses. */
+static unsigned int gpu_table_range(unsigned int *first)
+{
+	*first = mt_gpufreq_get_seg_max_opp_index();
+#ifdef CONFIG_MACH_MT6768
+	return mt_gpufreq_get_real_dvfs_table_num() - *first;
+#else
+	return mt_gpufreq_get_dvfs_table_num();
+#endif
+}
+
 ssize_t gpu_freq_table_show(struct kobject *kobj,
 		struct kobj_attribute *attr, char *buf)
 {
@@ -62,8 +73,7 @@ ssize_t gpu_freq_table_show(struct kobject *kobj,
 	int length;
 
 	power_table = pass_gpu_table_to_eara();
-	table_num = mt_gpufreq_get_dvfs_table_num();
-	max_opp_idx = mt_gpufreq_get_seg_max_opp_index();
+	table_num = gpu_table_range(&max_opp_idx);
 
 	for (idx = max_opp_idx; count < table_num; count++) {
 		length = scnprintf(temp + pos, 1024 - pos,
@@ -117,8 +127,7 @@ static ssize_t gpu_max_clock_store(struct kobject *kobj,
 					return -EINVAL;
 
 				power_table = pass_gpu_table_to_eara();
-				table_num = mt_gpufreq_get_dvfs_table_num();
-				max_opp_idx = mt_gpufreq_get_seg_max_opp_index();
+				table_num = gpu_table_range(&max_opp_idx);
 
 				if (!power_table || table_num == 0)
 					return -EINVAL;
@@ -186,8 +195,7 @@ static ssize_t gpu_min_clock_store(struct kobject *kobj,
 					return -EINVAL;
 
 				power_table = pass_gpu_table_to_eara();
-				table_num = mt_gpufreq_get_dvfs_table_num();
-				max_opp_idx = mt_gpufreq_get_seg_max_opp_index();
+				table_num = gpu_table_range(&max_opp_idx);
 
 				if (!power_table || table_num == 0)
 					return -EINVAL;

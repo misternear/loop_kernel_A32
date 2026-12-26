@@ -111,7 +111,10 @@
 #define VSRAM_VGPU_DIFF_BASE	(10000)		/* mV x 100 */
 #define VSRAM_OFFSET_MIN_MV	(-100)
 #define VSRAM_OFFSET_MAX_MV	(50)
-#define NUM_OF_OPP_IDX		(32)
+#define GPU_OC_OPPS		8
+#define GPU_OC_STEP_MHZ		25
+#define GPU_VOLT_FLOOR		60000	/* 600 mV */
+#define NUM_OF_OPP_IDX		(32 + GPU_OC_OPPS)
 
 /**************************************************
  * efuse Setting
