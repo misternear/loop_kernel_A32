@@ -109,8 +109,6 @@
 #define BUCK_DIFF_MIN		(10000)		/* mV x 100 */
 
 #define VSRAM_VGPU_DIFF_BASE	(10000)		/* mV x 100 */
-#define VSRAM_OFFSET_MIN_MV	(-100)
-#define VSRAM_OFFSET_MAX_MV	(50)
 #define NUM_OF_OPP_IDX		(32)
 
 /**************************************************
@@ -267,6 +265,7 @@ enum g_limited_idx_enum {
 	IDX_BATT_PERCENT_LIMITED,
 	IDX_BATT_OC_LIMITED,
 	IDX_PBM_LIMITED,
+	IDX_ADAPTIVE_OC_LIMITED,
 	NUMBER_OF_LIMITED_IDX,
 };
 enum g_volt_switch_enum {

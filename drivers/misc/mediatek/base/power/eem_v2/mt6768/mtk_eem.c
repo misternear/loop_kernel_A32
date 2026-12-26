@@ -66,6 +66,7 @@
 #include "mtk_ppm_api.h"
 #include "mtk_cpufreq_api.h"
 #include "mtk_eem_config.h"
+#include <mach/mtk_eem_api.h>
 #include "mtk_eem.h"
 #include "mtk_defeem.h"
 #include "mtk_eem_internal_ap.h"
@@ -1329,6 +1330,8 @@ static void eem_save_final_volt_aee(struct eem_det *ndet)
 static void get_volt_table_in_thread(struct eem_det *det)
 {
 	int volt_floor = 0;
+	int offset;
+	unsigned long flags;
 #if ENABLE_LOO
 	unsigned int init2chk = 0;
 	struct eem_det *highdet;
@@ -1612,7 +1615,10 @@ static void get_volt_table_in_thread(struct eem_det *det)
 		ndet->isHighTemp, ndet->volt_dcv);
 #endif
 
-	/* scale of det->volt_offset must equal 10uV */
+	/* Use one signed offset for the whole table, even during recovery. */
+	spin_lock_irqsave(&eem_spinlock, flags);
+	offset = ndet->volt_offset;
+	spin_unlock_irqrestore(&eem_spinlock, flags);
 	/* if has record table, min with record table of each cpu */
 	max_f = ndet->abs_freq_tbl[0];
 	min_f = ndet->abs_freq_tbl[ndet->num_freq_tbl - 1];
@@ -1653,7 +1659,7 @@ static void get_volt_table_in_thread(struct eem_det *det)
 		if (max_f != min_f) {
 			int ratio_num = ndet->abs_freq_tbl[i] - min_f;
 			int ratio_den = max_f - min_f;
-			int change_scaled = ndet->volt_offset * ratio_num;
+			int change_scaled = offset * ratio_num;
 
 			if (change_scaled < 0)
 				step_change = (change_scaled - (ratio_den / 2)) / ratio_den;
@@ -1798,6 +1804,7 @@ static int eem_volt_thread_handler(void *data)
 {
 	struct eem_ctrl *ctrl = (struct eem_ctrl *)data;
 	struct eem_det *det;
+	int pending;
 #ifdef CONFIG_EEM_AEE_RR_REC
 	int temp = -1;
 #endif
@@ -1816,9 +1823,11 @@ static int eem_volt_thread_handler(void *data)
 		return 0;
 	do {
 		eem_debug("In thread handler\n");
-		wait_event_interruptible(ctrl->wq, ctrl->volt_update);
+		wait_event_interruptible(ctrl->wq, atomic_read(&ctrl->volt_update));
+		/* A parity IRQ or another request during set_volt must survive. */
+		pending = atomic_xchg(&ctrl->volt_update, EEM_VOLT_NONE);
 
-		if ((ctrl->volt_update & EEM_VOLT_UPDATE) &&
+		if ((pending & EEM_VOLT_UPDATE) &&
 				det->ops->set_volt) {
 
 			get_volt_table_in_thread(det);
@@ -1888,14 +1897,9 @@ static int eem_volt_thread_handler(void *data)
 #endif
 		}
 
-		if ((ctrl->volt_update & EEM_VOLT_RESTORE) &&
-				det->ops->restore_default_volt){
+		if ((pending & EEM_VOLT_RESTORE) &&
+		    det->ops->restore_default_volt)
 			det->ops->restore_default_volt(det);
-			ctrl->volt_update = EEM_VOLT_NONE;
-		}
-
-		if (det->vop_check)
-			ctrl->volt_update = EEM_VOLT_NONE;
 
 	} while (!kthread_should_stop());
 	FUNC_EXIT(FUNC_LV_HELP);
@@ -2098,6 +2102,7 @@ static void eem_init_ctrl(struct eem_ctrl *ctrl)
 	eem_debug("In %s\n", __func__);
 	if (1) {
 		init_waitqueue_head(&ctrl->wq);
+		atomic_set(&ctrl->volt_update, EEM_VOLT_NONE);
 		ctrl->thread = kthread_run(eem_volt_thread_handler,
 				ctrl, ctrl->name);
 
@@ -2430,7 +2435,7 @@ static void eem_set_eem_volt(struct eem_det *det)
 	if (ctrl == NULL)
 		return;
 
-	ctrl->volt_update |= EEM_VOLT_UPDATE;
+	atomic_or(EEM_VOLT_UPDATE, &ctrl->volt_update);
 	dsb(sy);
 	eem_debug("@@!In %s\n", __func__);
 	wake_up_interruptible(&ctrl->wq);
@@ -2447,10 +2452,47 @@ static void eem_restore_eem_volt(struct eem_det *det)
 	if (ctrl == NULL)
 		return;
 
-	ctrl->volt_update |= EEM_VOLT_RESTORE;
+	atomic_or(EEM_VOLT_RESTORE, &ctrl->volt_update);
 	dsb(sy);
 	wake_up_interruptible(&ctrl->wq);
 #endif
+}
+
+/* Called with eem_spinlock held. Only the existing EEM thread writes rails. */
+static void eem_relax_undervolt(enum eem_det_id id)
+{
+	struct eem_det *det = &eem_detectors[id];
+	struct eem_ctrl *ctrl = id_to_eem_ctrl(det->ctrl_id);
+	int old = det->volt_offset;
+
+	if (old >= 0 || !ctrl || IS_ERR_OR_NULL(ctrl->thread) ||
+	    !det->ops || !det->ops->set_volt || det->disabled)
+		return;
+
+	/* Two 6.25 mV steps at the peak, tapered by the normal EEM path. */
+	det->volt_offset = min(old + 2, 0);
+	eem_set_eem_volt(det);
+	pr_warn_ratelimited("EEM: cache parity, %s offset %d -> %d steps\n",
+			    det->name, old, det->volt_offset);
+}
+
+void eem_cache_parity_backoff(unsigned int target_cpu)
+{
+	unsigned long flags;
+
+	/*
+	 * The MT6768 DT routes CPU0..5 to Little, CPU6..7 to Big and
+	 * uses 1024 for the shared cache IRQ. Little and CCI vote on
+	 * VPROC12 together. Never change VSRAM or the GPU offset here.
+	 */
+	spin_lock_irqsave(&eem_spinlock, flags);
+	if (target_cpu < 6 || target_cpu == 1024) {
+		eem_relax_undervolt(EEM_DET_L);
+		eem_relax_undervolt(EEM_DET_CCI);
+	} else if (target_cpu < 8) {
+		eem_relax_undervolt(EEM_DET_B);
+	}
+	spin_unlock_irqrestore(&eem_spinlock, flags);
 }
 
 #if 0
@@ -2669,7 +2711,6 @@ static void read_volt_from_VOP(struct eem_det *det)
 		temp30 = det->mon_vop30;
 		temp74 = det->mon_vop74;
 	}
-	det->vop_check = 1;
 
 #if ENABLE_LOO
 	if (det->loo_role == HIGH_BANK) {
@@ -2842,7 +2883,6 @@ static inline void handle_init02_isr(struct eem_det *det)
 	else
 		det->volt_dcv = (dcvoffset / 128);
 
-	det->vop_check = 0;
 	eem_set_eem_volt(det);
 	/*
 	 * Set EEMEN.EEMINITEN/EEMEN.EEMINIT2EN = 0x0 &
@@ -3062,7 +3102,6 @@ static inline void handle_mon_mode_isr(struct eem_det *det)
 
 	det->mon_vop30	= eem_read(EEM_VOP30);
 	det->mon_vop74	= eem_read(EEM_VOP74);
-	det->vop_check = 0;
 
 	/* check if thermal sensor init completed? */
 	det->t250 = eem_read(TEMP);
@@ -4460,8 +4499,8 @@ static ssize_t eem_offset_proc_write(struct file *file,
 			goto out;
 		}
 		ret = 0;
-		det->volt_offset = offset;
 		mt_ptp_lock(&flags);
+		det->volt_offset = offset;
 		eem_error("[%s]\n", __func__);
 		eem_set_eem_volt(det);
 		mt_ptp_unlock(&flags);
@@ -4530,13 +4569,14 @@ void eem_det_set_offset(int det_id, int offset)
 	}
 
 	det = &eem_detectors[det_id];
-	det->volt_offset = offset;
 	mt_ptp_lock(&flags);
+	det->volt_offset = offset;
 	eem_error("[%s]\n", __func__);
 	eem_set_eem_volt(det);
 	mt_ptp_unlock(&flags);
 }
 EXPORT_SYMBOL(eem_det_set_offset);
+
 PROC_FOPS_RO(eem_dump);
 PROC_FOPS_RW(eem_log_en);
 PROC_FOPS_RW(eem_setmargin);

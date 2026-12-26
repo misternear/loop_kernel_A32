@@ -192,7 +192,7 @@ struct eem_ctrl {
 	/* for voltage setting thread */
 	wait_queue_head_t wq;
 
-	int volt_update;
+	atomic_t volt_update;
 	struct task_struct *thread;
 };
 

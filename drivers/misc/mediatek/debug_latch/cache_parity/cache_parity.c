@@ -17,6 +17,7 @@
 #include <linux/module.h>
 #include <linux/irq.h>
 #include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/irqreturn.h>
@@ -29,6 +30,9 @@
 #include <cache_parity.h>
 #include <asm/cputype.h>
 #include <linux/irqchip/mtk-gic-extend.h>
+#if defined(CONFIG_MACH_MT6768) && defined(CONFIG_MTK_PTPOD)
+#include <mach/mtk_eem_api.h>
+#endif
 
 /*
  * internal weak function, by-chip implemented.
@@ -92,10 +96,20 @@ static struct cache_parity_work_data {
 static ssize_t cache_status_show(struct device_driver *driver,
 				 char *buf)
 {
+	unsigned long flags;
+	bool happened;
+	unsigned int times;
+	u64 timestamp;
 
-	if (cache_error_happened)
+	spin_lock_irqsave(&parity_isr_lock, flags);
+	happened = cache_error_happened;
+	times = cache_error_times;
+	timestamp = cache_error_timestamp;
+	spin_unlock_irqrestore(&parity_isr_lock, flags);
+
+	if (happened)
 		return snprintf(buf, PAGE_SIZE, "True, %u times (%llu ns)\n",
-				cache_error_times, cache_error_timestamp);
+				times, timestamp);
 	else
 		return snprintf(buf, PAGE_SIZE, "False\n");
 }
@@ -260,18 +274,16 @@ static irqreturn_t default_parity_isr_v2(int irq, void *dev_id)
 static irqreturn_t default_parity_isr_v1(int irq, void *dev_id)
 {
 	struct parity_record_t *parity_record;
-	unsigned int status;
+	unsigned int status, pending;
 	unsigned int offset;
 	unsigned int irq_idx;
 	unsigned int i;
-
-	cache_error_happened = true;
+	int ret = 0;
 
 	for (i = 0, parity_record = NULL; i < irq_count; i++) {
 		if (parity_irq_record[i].irq == irq) {
 			irq_idx = i;
 			parity_record = &(parity_irq_record[i].parity_record);
-			pr_info("parity isr for %d\n", i);
 			break;
 		}
 	}
@@ -281,13 +293,19 @@ static irqreturn_t default_parity_isr_v1(int irq, void *dev_id)
 		return IRQ_HANDLED;
 	}
 
+	/* Multiple CPU IRQs share a status register. Consume a latch once. */
+	spin_lock(&parity_isr_lock);
 	status = readl(parity_debug_base + parity_record->check_offset);
-	pr_info("status 0x%x\n", status);
+	if (!(status & parity_record->check_mask)) {
+		spin_unlock(&parity_isr_lock);
+		return IRQ_HANDLED;
+	}
 
-	if (status & parity_record->check_mask)
-		pr_info("detect cache parity error\n");
-	else
-		pr_info("no cache parity error\n");
+	cache_error_happened = true;
+	cache_error_times++;
+	cache_error_timestamp = local_clock();
+	pr_err("detect cache parity error: IRQ index %u, status %#x\n",
+	       irq_idx, status);
 
 	for (i = 0; i < parity_record->dump_length; i += 4) {
 		offset = parity_record->dump_offset + i;
@@ -295,6 +313,29 @@ static irqreturn_t default_parity_isr_v1(int irq, void *dev_id)
 			readl(parity_debug_base + offset));
 	}
 
+	if (parity_record->clear_mask) {
+		writel(parity_record->clear_mask,
+			parity_debug_base + parity_record->clear_offset);
+		dsb(sy);
+		writel(0x0,
+			parity_debug_base + parity_record->clear_offset);
+		dsb(sy);
+
+		ret = readl_poll_timeout_atomic(
+			parity_debug_base + parity_record->check_offset,
+			pending, !(pending & parity_record->check_mask), 1, 1000);
+	}
+
+	spin_unlock(&parity_isr_lock);
+	if (ret) {
+		/* A stuck level IRQ must not consume every undervolt step. */
+		disable_irq_nosync(irq);
+		pr_err("cache parity: failed to clear IRQ %d, disabled\n", irq);
+	}
+
+#if defined(CONFIG_MACH_MT6768) && defined(CONFIG_MTK_PTPOD)
+	eem_cache_parity_backoff(parity_irq_record[irq_idx].target_cpu);
+#endif
 #ifdef CONFIG_MTK_ENG_BUILD
 	WARN_ON(1);
 #else
@@ -305,24 +346,6 @@ static irqreturn_t default_parity_isr_v1(int irq, void *dev_id)
 	} else
 		WARN_ON(1);
 #endif
-
-	spin_lock(&parity_isr_lock);
-
-	if (parity_record->clear_mask) {
-		writel(parity_record->clear_mask,
-			parity_debug_base + parity_record->clear_offset);
-		dsb(sy);
-		writel(0x0,
-			parity_debug_base + parity_record->clear_offset);
-		dsb(sy);
-
-		while (readl(parity_debug_base + parity_record->check_offset) &
-			parity_record->check_mask) {
-			udelay(1);
-		}
-	}
-
-	spin_unlock(&parity_isr_lock);
 
 	return IRQ_HANDLED;
 }
@@ -407,8 +430,13 @@ static int cache_parity_probe_v1(struct platform_device *pdev)
 		return -ENOMEM;
 
 	size = size >> 2;
-	of_property_read_variable_u32_array(node, "irq_config",
+	ret = of_property_read_variable_u32_array(node, "irq_config",
 		(u32 *)parity_irq_config, size, size);
+	if (ret < 0) {
+		kfree(parity_irq_config);
+		kfree(parity_irq_record);
+		return ret;
+	}
 
 	for (i = 0; i < irq_count; i++) {
 		memcpy(
@@ -421,6 +449,7 @@ static int cache_parity_probe_v1(struct platform_device *pdev)
 		pr_info("get %d for %d\n", irq, i);
 
 		target_cpu = parity_irq_config[i].target_cpu;
+		parity_irq_record[i].target_cpu = target_cpu;
 		if (target_cpu != 1024) {
 			ret = irq_set_affinity(irq, cpumask_of(target_cpu));
 			if (ret)

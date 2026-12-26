@@ -16,17 +16,17 @@
  *   loop_cmdline_offset.eem_l=-4 loop_cmdline_offset.eem_b=-6
  *   loop_cmdline_offset.eem_cci=-2
  *   loop_cmdline_offset.gpu_volt_mv=-30 loop_cmdline_offset.gpu_freq_mhz=0
- *   loop_cmdline_offset.gpu_vsram_mv=-10
  *
  * eem_*   : PMIC steps (6.25 mV), -24..0 for CPU and -16..0 for CCI.
- * gpu_*   : mV / MHz via gpufreq_set_{volt,freq,vsram}_offset() in
+ * gpu_*   : mV / MHz via gpufreq_set_{volt,freq}_offset() in
  *           mtk_gpufreq_core.c. Those queue the value until the gpufreq
  *           probe has built the OPP table. Without the core patch, drop
  *           the LOOP_GPUFREQ_SETTERS define and the params are accepted
  *           and ignored.
  *
- * Applied values are readable in
- * /sys/module/loop_cmdline_offset/parameters/.
+ * Requested boot values are readable in
+ * /sys/module/loop_cmdline_offset/parameters/. Read the current EEM
+ * offsets from /proc/eem/EEM_DET_{L,B,CCI}/eem_offset after parity recovery.
  */
 
 #include <linux/init.h>
@@ -49,7 +49,6 @@ extern void eem_det_set_offset(int det_id, int offset);
 #ifdef LOOP_GPUFREQ_SETTERS
 extern int gpufreq_set_volt_offset(int mv);
 extern int gpufreq_set_freq_offset(int mhz);
-extern int gpufreq_set_vsram_offset(int mv);
 #endif
 
 #undef pr_fmt
@@ -112,8 +111,6 @@ LOOP_PARAM(gpu_volt_mv, gpufreq_set_volt_offset,
 	   GPU_VOLT_OFFSET_MIN_MV, GPU_VOLT_OFFSET_MAX_MV);
 LOOP_PARAM(gpu_freq_mhz, gpufreq_set_freq_offset,
 	   -GPU_FREQ_OFFSET_MAX_MHZ, GPU_FREQ_OFFSET_MAX_MHZ);
-LOOP_PARAM(gpu_vsram_mv, gpufreq_set_vsram_offset,
-	   VSRAM_OFFSET_MIN_MV, VSRAM_OFFSET_MAX_MV);
 #else
 /* accepted so a cmdline written by anykernel.sh does not trip on them */
 static int loop_apply_nop(int value)
@@ -124,7 +121,6 @@ static int loop_apply_nop(int value)
 LOOP_PARAM(gpu_volt_mv, loop_apply_nop,
 	   GPU_VOLT_OFFSET_MIN_MV, GPU_VOLT_OFFSET_MAX_MV);
 LOOP_PARAM(gpu_freq_mhz, loop_apply_nop, INT_MIN, INT_MAX);
-LOOP_PARAM(gpu_vsram_mv, loop_apply_nop, INT_MIN, INT_MAX);
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_PTPOD)
@@ -145,7 +141,6 @@ LOOP_EEM_PARAM(eem_cci, EEM_DET_CCI, -16);
 static struct loop_param *const loop_params[] = {
 	&loop_gpu_volt_mv,
 	&loop_gpu_freq_mhz,
-	&loop_gpu_vsram_mv,
 #if IS_ENABLED(CONFIG_MTK_PTPOD)
 	&loop_eem_l,
 	&loop_eem_b,

@@ -154,7 +154,6 @@ struct eem_det {
 	/* only when init2, eem need to set volt to upower */
 	unsigned int set_volt_to_upower:1;
 	unsigned int init2_done:1;
-	unsigned int vop_check:1;
 
 };
 
