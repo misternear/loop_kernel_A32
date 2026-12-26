@@ -18,9 +18,7 @@
  *   loop_cmdline_offset.gpu_volt_mv=-30 loop_cmdline_offset.gpu_freq_mhz=0
  *   loop_cmdline_offset.gpu_vsram_mv=-10
  *
- * eem_*   : PMIC steps (6.25 mV), -32..0. eem_det_set_offset() enforces
- *           the same range itself but returns void, so it is checked
- *           here too so that a bad value is reported.
+ * eem_*   : PMIC steps (6.25 mV), -24..0 for CPU and -16..0 for CCI.
  * gpu_*   : mV / MHz via gpufreq_set_{volt,freq,vsram}_offset() in
  *           mtk_gpufreq_core.c. Those queue the value until the gpufreq
  *           probe has built the OPP table. Without the core patch, drop
@@ -38,6 +36,8 @@
 #include <linux/moduleparam.h>
 #include <linux/types.h>
 
+#include "mtk_gpufreq_core.h"
+
 #if IS_ENABLED(CONFIG_MTK_PTPOD)
 #include "mtk_eem.h"
 /* defined and exported in eem_v2/mt6768/mtk_eem.c, not in the header */
@@ -54,10 +54,6 @@ extern int gpufreq_set_vsram_offset(int mv);
 
 #undef pr_fmt
 #define pr_fmt(fmt) "loop_offset: " fmt
-
-#define LOOP_EEM_MIN_STEPS	(-32)	/* matches eem_det_set_offset() */
-#define LOOP_GPU_VOLT_MIN_MV	(-150)	/* matches GPU_VOLT_OFFSET_MIN_MV */
-#define LOOP_GPU_VOLT_MAX_MV	(50)	/* matches GPU_VOLT_OFFSET_MAX_MV */
 
 typedef int (*loop_apply_fn)(int value);
 
@@ -113,10 +109,11 @@ static const struct kernel_param_ops loop_param_ops = {
 
 #ifdef LOOP_GPUFREQ_SETTERS
 LOOP_PARAM(gpu_volt_mv, gpufreq_set_volt_offset,
-	   LOOP_GPU_VOLT_MIN_MV, LOOP_GPU_VOLT_MAX_MV);
-LOOP_PARAM(gpu_freq_mhz, gpufreq_set_freq_offset, INT_MIN, INT_MAX);
-/* range is enforced by the core (VSRAM_OFFSET_MIN_MV / _MAX_MV) */
-LOOP_PARAM(gpu_vsram_mv, gpufreq_set_vsram_offset, INT_MIN, INT_MAX);
+	   GPU_VOLT_OFFSET_MIN_MV, GPU_VOLT_OFFSET_MAX_MV);
+LOOP_PARAM(gpu_freq_mhz, gpufreq_set_freq_offset,
+	   -GPU_FREQ_OFFSET_MAX_MHZ, GPU_FREQ_OFFSET_MAX_MHZ);
+LOOP_PARAM(gpu_vsram_mv, gpufreq_set_vsram_offset,
+	   VSRAM_OFFSET_MIN_MV, VSRAM_OFFSET_MAX_MV);
 #else
 /* accepted so a cmdline written by anykernel.sh does not trip on them */
 static int loop_apply_nop(int value)
@@ -125,24 +122,24 @@ static int loop_apply_nop(int value)
 }
 
 LOOP_PARAM(gpu_volt_mv, loop_apply_nop,
-	   LOOP_GPU_VOLT_MIN_MV, LOOP_GPU_VOLT_MAX_MV);
+	   GPU_VOLT_OFFSET_MIN_MV, GPU_VOLT_OFFSET_MAX_MV);
 LOOP_PARAM(gpu_freq_mhz, loop_apply_nop, INT_MIN, INT_MAX);
 LOOP_PARAM(gpu_vsram_mv, loop_apply_nop, INT_MIN, INT_MAX);
 #endif
 
 #if IS_ENABLED(CONFIG_MTK_PTPOD)
 /* eem_det_set_offset() takes the detector id and returns void */
-#define LOOP_EEM_PARAM(_name, _id)					\
+#define LOOP_EEM_PARAM(_name, _id, _min)					\
 	static int loop_apply_##_name(int value)			\
 	{								\
 		eem_det_set_offset(_id, value);				\
 		return 0;						\
 	}								\
-	LOOP_PARAM(_name, loop_apply_##_name, LOOP_EEM_MIN_STEPS, 0)
+	LOOP_PARAM(_name, loop_apply_##_name, _min, 0)
 
-LOOP_EEM_PARAM(eem_l, EEM_DET_L);
-LOOP_EEM_PARAM(eem_b, EEM_DET_B);
-LOOP_EEM_PARAM(eem_cci, EEM_DET_CCI);
+LOOP_EEM_PARAM(eem_l, EEM_DET_L, -24);
+LOOP_EEM_PARAM(eem_b, EEM_DET_B, -24);
+LOOP_EEM_PARAM(eem_cci, EEM_DET_CCI, -16);
 #endif
 
 static struct loop_param *const loop_params[] = {

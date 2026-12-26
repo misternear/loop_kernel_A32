@@ -227,6 +227,8 @@ static const struct file_operations mt_ ## name ## _proc_fops =	\
  * Operation Definition
  **************************************************/
 #define VOLT_NORMALIZATION(volt)		((volt % 625) ? (volt - (volt % 625) + 625) : volt)
+#define GPU_FREQ_OFFSET_MAX_MHZ		200
+#define GPU_VOLT_FLOOR			60000	/* 600 mV */
 #define GPU_VOLT_OFFSET_MAX_MV		(50)
 #define GPU_VOLT_OFFSET_MIN_MV		(-150)
 #ifndef MIN
